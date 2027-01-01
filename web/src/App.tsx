@@ -62,6 +62,7 @@ export function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [triageCursor, setTriageCursor] = useState(0);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [toast, setToast] = useState<string | null>(null);
 
   // Create project form state
@@ -123,6 +124,7 @@ export function App() {
       qc.invalidateQueries({ queryKey: ['issue'] });
       qc.invalidateQueries({ queryKey: ['retro'] });
       qc.invalidateQueries({ queryKey: ['health'] });
+      qc.invalidateQueries({ queryKey: ['burndown'] });
     });
     return () => es.close();
   }, [qc]);
@@ -214,6 +216,33 @@ export function App() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['issues', projectId] }),
     onError: (err: Error) => notify(err.message),
   });
+
+  const bulkMut = useMutation({
+    mutationFn: api.bulkUpdateIssues,
+    onSuccess: (res) => {
+      setSelectedKeys([]);
+      qc.invalidateQueries({ queryKey: ['issues', projectId] });
+      notify(`Updated ${res.updated} ticket(s)`);
+    },
+    onError: (err: Error) => notify(err.message),
+  });
+
+  const importMut = useMutation({
+    mutationFn: api.importWorkspace,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['projects'] });
+      qc.invalidateQueries({ queryKey: ['sprints'] });
+      qc.invalidateQueries({ queryKey: ['issues'] });
+      notify(`Imported ${res.issues} ticket(s), ${res.projects} project(s)`);
+    },
+    onError: (err: Error) => notify(err.message),
+  });
+
+  const toggleSelectKey = (key: string) => {
+    setSelectedKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+  };
 
   const createSprintMut = useMutation({
     mutationFn: async () => {
@@ -521,6 +550,52 @@ export function App() {
 
         {tab === 'backlog' ? (
           <div className="list-panel">
+            {selectedKeys.length > 0 ? (
+              <div className="bulk-bar">
+                <span className="issue-key">{selectedKeys.length} selected</span>
+                <div className="list-row-actions">
+                  {activeSprint ? (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() =>
+                        bulkMut.mutate({
+                          keys: selectedKeys,
+                          sprint_id: activeSprint.id,
+                        })
+                      }
+                    >
+                      Move to {activeSprint.name}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() =>
+                      bulkMut.mutate({ keys: selectedKeys, priority: 'high' })
+                    }
+                  >
+                    Mark high
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() =>
+                      bulkMut.mutate({ keys: selectedKeys, status: 'done' })
+                    }
+                  >
+                    Mark done
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-text"
+                    onClick={() => setSelectedKeys([])}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {backlogIssues.length === 0 ? (
               <p className="empty-state">
                 Backlog is clear. Press C to capture a ticket.
@@ -528,6 +603,12 @@ export function App() {
             ) : (
               backlogIssues.map((issue) => (
                 <div key={issue.id} className="list-row">
+                  <input
+                    type="checkbox"
+                    checked={selectedKeys.includes(issue.key)}
+                    onChange={() => toggleSelectKey(issue.key)}
+                    aria-label={`Select ${issue.key}`}
+                  />
                   <button
                     type="button"
                     className="list-row-main"
@@ -567,6 +648,42 @@ export function App() {
 
         {tab === 'triage' ? (
           <div className="list-panel">
+            {selectedKeys.length > 0 ? (
+              <div className="bulk-bar">
+                <span className="issue-key">{selectedKeys.length} selected</span>
+                <div className="list-row-actions">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() =>
+                      bulkMut.mutate({
+                        keys: selectedKeys,
+                        status: 'todo',
+                        sprint_id: activeSprint?.id ?? null,
+                      })
+                    }
+                  >
+                    Accept selected
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() =>
+                      bulkMut.mutate({ keys: selectedKeys, status: 'declined' })
+                    }
+                  >
+                    Decline selected
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-text"
+                    onClick={() => setSelectedKeys([])}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {triageIssues.length === 0 ? (
               <p className="empty-state">
                 Triage inbox is clear. Items filed via kvikk mcp or kvikk triage appear here.
@@ -577,6 +694,12 @@ export function App() {
                   key={issue.id}
                   className={`list-row ${idx === Math.min(triageCursor, triageIssues.length - 1) ? 'is-selected' : ''}`}
                 >
+                  <input
+                    type="checkbox"
+                    checked={selectedKeys.includes(issue.key)}
+                    onChange={() => toggleSelectKey(issue.key)}
+                    aria-label={`Select ${issue.key}`}
+                  />
                   <button
                     type="button"
                     className="list-row-main"
@@ -640,6 +763,7 @@ export function App() {
         {tab === 'health' && projectId ? (
           <HealthView
             projectId={projectId}
+            activeSprintId={activeSprint?.id ?? null}
             onSelectIssue={setActiveIssueKey}
           />
         ) : null}
@@ -945,6 +1069,26 @@ export function App() {
           <a href="/api/export" download="kvikk-export.json" style={{ color: 'inherit' }}>
             Export JSON
           </a>
+          {' · '}
+          <label className="import-link">
+            Import JSON
+            <input
+              type="file"
+              accept="application/json"
+              hidden
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                try {
+                  const parsed = JSON.parse(await file.text());
+                  importMut.mutate(parsed);
+                } catch {
+                  notify('Invalid JSON file');
+                }
+                e.target.value = '';
+              }}
+            />
+          </label>
         </span>
       </footer>
     </div>

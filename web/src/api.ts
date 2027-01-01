@@ -105,6 +105,31 @@ export interface StandupDigest {
   markdown: string;
 }
 
+export interface BurndownPoint {
+  day: number;
+  remaining_issues: number;
+  remaining_points: number;
+  ideal_issues: number;
+  ideal_points: number;
+}
+
+export interface SprintBurndown {
+  sprint_id: string;
+  sprint_name: string;
+  total_issues: number;
+  completed_issues: number;
+  total_points: number;
+  completed_points: number;
+  points: BurndownPoint[];
+}
+
+export interface ImportSummary {
+  projects: number;
+  sprints: number;
+  issues: number;
+  dod_items: number;
+}
+
 export type RetroColumn = 'went_well' | 'needs_work' | 'action_item';
 
 export interface RetroItem {
@@ -317,4 +342,26 @@ export const api = {
     req<StandupDigest>(
       `/api/projects/${encodeURIComponent(projectId)}/standup?hours=${hours}`,
     ),
+
+  bulkUpdateIssues: (body: {
+    keys: string[];
+    status?: IssueStatus;
+    priority?: IssuePriority;
+    sprint_id?: string | null;
+  }) =>
+    req<{ updated: number }>('/api/issues/bulk', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  sprintBurndown: (sprintId: string) =>
+    req<SprintBurndown>(
+      `/api/sprints/${encodeURIComponent(sprintId)}/burndown`,
+    ),
+
+  importWorkspace: (dump: unknown) =>
+    req<ImportSummary>('/api/import', {
+      method: 'POST',
+      body: JSON.stringify(dump),
+    }),
 };

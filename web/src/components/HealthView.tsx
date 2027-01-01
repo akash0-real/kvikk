@@ -3,6 +3,7 @@ import { api } from '../api';
 
 interface HealthViewProps {
   projectId: string;
+  activeSprintId: string | null;
   onSelectIssue: (key: string) => void;
 }
 
@@ -12,14 +13,25 @@ function fmtDays(val: number | null): string {
   return `${val.toFixed(1)}d`;
 }
 
-export function HealthView({ projectId, onSelectIssue }: HealthViewProps) {
+export function HealthView({
+  projectId,
+  activeSprintId,
+  onSelectIssue,
+}: HealthViewProps) {
   const healthQuery = useQuery({
     queryKey: ['health', projectId],
     queryFn: () => api.projectHealth(projectId),
     enabled: Boolean(projectId),
   });
 
+  const burndownQuery = useQuery({
+    queryKey: ['burndown', activeSprintId],
+    queryFn: () => api.sprintBurndown(activeSprintId!),
+    enabled: Boolean(activeSprintId),
+  });
+
   const data = healthQuery.data;
+  const bd = burndownQuery.data;
 
   if (healthQuery.isLoading || !data) {
     return <p className="empty-state">Loading flow metrics...</p>;
@@ -54,6 +66,74 @@ export function HealthView({ projectId, onSelectIssue }: HealthViewProps) {
           <span className="metric-note">Tickets rolled over across sprints</span>
         </div>
       </section>
+
+      {bd && bd.points.length > 0 ? (
+        <section className="burndown-panel" aria-label="Sprint burndown chart">
+          <div className="column-head">
+            <h3 className="column-title">
+              Sprint burndown · {bd.sprint_name}
+            </h3>
+            <span className="count-num">
+              {bd.completed_issues}/{bd.total_issues} tickets ·{' '}
+              {bd.completed_points}/{bd.total_points} pts done
+            </span>
+          </div>
+          <div className="burndown-body">
+            {(() => {
+              const w = 640;
+              const h = 180;
+              const pad = 24;
+              const maxY = Math.max(bd.total_points, 1);
+              const maxX = Math.max(bd.points.length - 1, 1);
+              const x = (i: number) => pad + (i / maxX) * (w - pad * 2);
+              const y = (v: number) => h - pad - (v / maxY) * (h - pad * 2);
+              const idealLine = bd.points
+                .map((p, i) => `${x(i).toFixed(1)},${y(p.ideal_points).toFixed(1)}`)
+                .join(' ');
+              const actualLine = bd.points
+                .map((p, i) => `${x(i).toFixed(1)},${y(p.remaining_points).toFixed(1)}`)
+                .join(' ');
+              return (
+                <svg
+                  viewBox={`0 0 ${w} ${h}`}
+                  className="burndown-svg"
+                  role="img"
+                  aria-label={`Burndown chart for ${bd.sprint_name}`}
+                >
+                  <line x1={pad} y1={pad} x2={pad} y2={h - pad} stroke="var(--rule-strong)" strokeWidth="1" />
+                  <line x1={pad} y1={h - pad} x2={w - pad} y2={h - pad} stroke="var(--rule-strong)" strokeWidth="1" />
+                  <polyline
+                    fill="none"
+                    stroke="var(--ink-muted)"
+                    strokeWidth="1.5"
+                    strokeDasharray="4 4"
+                    points={idealLine}
+                  />
+                  <polyline
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth="2.5"
+                    points={actualLine}
+                  />
+                  {bd.points.map((p, i) => (
+                    <circle
+                      key={p.day}
+                      cx={x(i)}
+                      cy={y(p.remaining_points)}
+                      r="3.5"
+                      fill="var(--accent)"
+                    />
+                  ))}
+                </svg>
+              );
+            })()}
+            <div className="burndown-legend">
+              <span>Dashed: ideal pace</span>
+              <span className="lease-text">Solid: remaining points</span>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <section className="list-panel" aria-label="Active WIP">
         <div className="column-head">
