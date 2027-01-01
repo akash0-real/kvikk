@@ -53,11 +53,17 @@ export function App() {
   const [tab, setTab] = useState<WorkspaceTab>('board');
   const [activeIssueKey, setActiveIssueKey] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [projectOpen, setProjectOpen] = useState(false);
   const [sprintOpen, setSprintOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [triageCursor, setTriageCursor] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Create project form state
+  const [projKey, setProjKey] = useState('');
+  const [projName, setProjName] = useState('');
 
   // Create ticket form state
   const [title, setTitle] = useState('');
@@ -100,7 +106,33 @@ export function App() {
     queryKey: ['issues', projectId],
     queryFn: () => api.listIssues({ project_id: projectId }),
     enabled: Boolean(projectId),
-    refetchInterval: 5000,
+  });
+
+  // Live SSE sync for instant multi-tab and HTTP MCP updates
+  useEffect(() => {
+    const es = new EventSource('/api/events');
+    es.onopen = () => setSseConnected(true);
+    es.onerror = () => setSseConnected(false);
+    es.addEventListener('kvikk', () => {
+      qc.invalidateQueries({ queryKey: ['projects'] });
+      qc.invalidateQueries({ queryKey: ['sprints'] });
+      qc.invalidateQueries({ queryKey: ['issues'] });
+      qc.invalidateQueries({ queryKey: ['issue'] });
+    });
+    return () => es.close();
+  }, [qc]);
+
+  const createProjectMut = useMutation({
+    mutationFn: () => api.createProject(projKey.trim(), projName.trim()),
+    onSuccess: (created) => {
+      qc.invalidateQueries({ queryKey: ['projects'] });
+      setSelectedProjectId(created.id);
+      setProjKey('');
+      setProjName('');
+      setProjectOpen(false);
+      notify(`Created project ${created.key}`);
+    },
+    onError: (err: Error) => notify(err.message),
   });
 
   const searchQuery = useQuery({
@@ -217,7 +249,14 @@ export function App() {
         return;
       }
 
-      if (typing || createOpen || sprintOpen || searchOpen || activeIssueKey) {
+      if (
+        typing ||
+        createOpen ||
+        projectOpen ||
+        sprintOpen ||
+        searchOpen ||
+        activeIssueKey
+      ) {
         return;
       }
 
@@ -271,6 +310,7 @@ export function App() {
     activeSprint,
     createOpen,
     notify,
+    projectOpen,
     quickUpdateMut,
     searchOpen,
     sprintOpen,
@@ -306,20 +346,25 @@ export function App() {
             Kvikk
           </a>
 
-          {projectsQuery.data && projectsQuery.data.length > 1 ? (
-            <select
-              className="project-select"
-              aria-label="Select project"
-              value={projectId}
-              onChange={(e) => setSelectedProjectId(e.target.value)}
-            >
-              {projectsQuery.data.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.key})
-                </option>
-              ))}
-            </select>
-          ) : null}
+          <select
+            className="project-select"
+            aria-label="Select project"
+            value={projectId}
+            onChange={(e) => {
+              if (e.target.value === '__new__') {
+                setProjectOpen(true);
+              } else {
+                setSelectedProjectId(e.target.value);
+              }
+            }}
+          >
+            {(projectsQuery.data ?? []).map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.key})
+              </option>
+            ))}
+            <option value="__new__">+ New project</option>
+          </select>
 
           <div className="segmented" role="tablist" aria-label="Workspace views">
             <button
@@ -629,6 +674,64 @@ export function App() {
         </form>
       </ModalDialog>
 
+      {/* Create Project Modal */}
+      <ModalDialog
+        open={projectOpen}
+        title="New project"
+        onClose={() => setProjectOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setProjectOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="create-project-form"
+              className="btn-primary"
+              disabled={createProjectMut.isPending}
+            >
+              Create project
+            </button>
+          </>
+        }
+      >
+        <form
+          id="create-project-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (projKey.trim() && projName.trim()) createProjectMut.mutate();
+          }}
+          className="field"
+        >
+          <div className="field">
+            <label htmlFor="proj-key">Key (1-8 chars)</label>
+            <input
+              id="proj-key"
+              autoFocus
+              required
+              maxLength={8}
+              value={projKey}
+              onChange={(e) => setProjKey(e.target.value.toUpperCase())}
+              placeholder="API"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="proj-name">Project name</label>
+            <input
+              id="proj-name"
+              required
+              value={projName}
+              onChange={(e) => setProjName(e.target.value)}
+              placeholder="Backend Platform"
+            />
+          </div>
+        </form>
+      </ModalDialog>
+
       {/* Start Sprint Modal */}
       <ModalDialog
         open={sprintOpen}
@@ -742,7 +845,12 @@ export function App() {
 
       <footer className="statusbar">
         <span>C new ticket · / search · 1 board · 2 backlog · 3 triage</span>
-        <span>SQLite WAL · MCP ready</span>
+        <span>
+          SQLite WAL · {sseConnected ? 'SSE live' : 'SSE reconnecting'} · MCP /mcp ·{' '}
+          <a href="/api/export" download="kvikk-export.json" style={{ color: 'inherit' }}>
+            Export JSON
+          </a>
+        </span>
       </footer>
     </div>
   );
