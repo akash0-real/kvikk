@@ -166,6 +166,14 @@ fn tool_definitions(read_only: bool) -> Vec<Value> {
             "description": "Return project cycle-time SLE percentiles (50/85/95), carryover rate, and aging WIP tickets.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
+        json!({
+            "name": "standup_digest",
+            "description": "Return an auto-generated async daily standup digest in Markdown and structured JSON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "hours": { "type": "integer", "default": 24 } }
+            }
+        }),
     ];
 
     if !read_only {
@@ -276,6 +284,14 @@ async fn call_tool(
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(health).unwrap_or_default())
         }
+        "standup_digest" => {
+            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24);
+            let digest = store
+                .standup_digest(project_id, hours)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(digest).unwrap_or_default())
+        }
         "claim_ticket" | "verify_dod_item" | "update_ticket_status" | "create_triage_item"
             if read_only =>
         {
@@ -342,6 +358,7 @@ async fn call_tool(
                         assignee_dev: None,
                         assignee_reviewer: None,
                         assignee_qa: None,
+                        story_points: None,
                         expected_updated_at: None,
                         actor: Some(agent.to_string()),
                     },
