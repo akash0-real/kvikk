@@ -313,6 +313,16 @@ pub struct ImportSummary {
     pub dod_items: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: String,
+    pub provider: String,
+    pub subject: String,
+    pub email: Option<String>,
+    pub name: String,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetroColumn {
