@@ -139,6 +139,9 @@ pub struct Issue {
     pub description: String,
     pub leased_by: Option<String>,
     pub lease_expires_at: Option<i64>,
+    pub assignee_dev: Option<String>,
+    pub assignee_reviewer: Option<String>,
+    pub assignee_qa: Option<String>,
     pub carried_count: i64,
     pub added_mid_sprint: bool,
     pub created_at: i64,
@@ -193,6 +196,9 @@ pub struct CreateIssueInput {
     pub description: String,
     #[serde(default)]
     pub dod_labels: Vec<String>,
+    pub assignee_dev: Option<String>,
+    pub assignee_reviewer: Option<String>,
+    pub assignee_qa: Option<String>,
     pub actor: Option<String>,
 }
 
@@ -203,6 +209,9 @@ pub struct UpdateIssueInput {
     pub status: Option<IssueStatus>,
     pub priority: Option<IssuePriority>,
     pub sprint_id: Option<Option<String>>,
+    pub assignee_dev: Option<Option<String>>,
+    pub assignee_reviewer: Option<Option<String>>,
+    pub assignee_qa: Option<Option<String>>,
     pub expected_updated_at: Option<i64>,
     pub actor: Option<String>,
 }
