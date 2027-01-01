@@ -739,6 +739,11 @@ export function App() {
           {toast}
         </div>
       ) : null}
+
+      <footer className="statusbar">
+        <span>C new ticket · / search · 1 board · 2 backlog · 3 triage</span>
+        <span>SQLite WAL · MCP ready</span>
+      </footer>
     </div>
   );
 }

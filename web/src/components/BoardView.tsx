@@ -102,7 +102,7 @@ function BoardColumn({
     >
       <div className="column-head">
         <h3 className="column-title">
-          <span className="status-dot" data-status={status} aria-hidden="true" />
+          <span className="status-bar" data-status={status} aria-hidden="true" />
           {label}
         </h3>
         <span className="count-num">{issues.length}</span>
@@ -192,20 +192,25 @@ function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
         </span>
       </div>
       <p className="card-title">{issue.title}</p>
-      <div className="card-meta">
-        {issue.dod_total > 0 ? (
-          <span>
-            DoD {issue.dod_done}/{issue.dod_total}
-          </span>
-        ) : null}
-        {leaseActive ? (
-          <span className="lease-text">leased: {issue.leased_by}</span>
-        ) : null}
-        {issue.carried_count > 0 ? (
-          <span>carried x{issue.carried_count}</span>
-        ) : null}
-        {issue.added_mid_sprint ? <span>mid-sprint</span> : null}
-      </div>
+      {(issue.dod_total > 0 ||
+        leaseActive ||
+        issue.carried_count > 0 ||
+        issue.added_mid_sprint) ? (
+        <div className="card-meta">
+          {issue.dod_total > 0 ? (
+            <span>
+              DoD {issue.dod_done}/{issue.dod_total}
+            </span>
+          ) : null}
+          {leaseActive ? (
+            <span className="lease-text">leased:{issue.leased_by}</span>
+          ) : null}
+          {issue.carried_count > 0 ? (
+            <span>carried x{issue.carried_count}</span>
+          ) : null}
+          {issue.added_mid_sprint ? <span>mid-sprint</span> : null}
+        </div>
+      ) : null}
     </button>
   );
 }
