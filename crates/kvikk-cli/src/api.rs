@@ -1,19 +1,22 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use hmac::{Hmac, Mac};
 use kvikk_core::{
-    CreateIssueInput, CreateProjectInput, CreateSprintInput, IssueStatus, KvikkError, KvikkStore,
-    MoveIssueInput, UpdateIssueInput,
+    CreateIssueInput, CreateProjectInput, CreateRetroInput, CreateSprintInput, IssueStatus,
+    KvikkError, KvikkStore, MoveIssueInput, UpdateIssueInput,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -93,6 +96,12 @@ struct ClaimBody {
     ttl_ms: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct RetroListQuery {
+    project_id: Option<String>,
+    sprint_id: Option<String>,
+}
+
 pub fn router(store: KvikkStore) -> Router {
     let (tx, _) = broadcast::channel(64);
     let state = AppState { store, tx };
@@ -102,6 +111,7 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/events", get(sse_events))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{project_id}/sprints", get(list_sprints))
+        .route("/projects/{project_id}/health", get(project_health))
         .route("/sprints", post(create_sprint))
         .route("/sprints/{sprint_id}/start", post(start_sprint))
         .route("/sprints/{sprint_id}/complete", post(complete_sprint))
@@ -112,6 +122,11 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/issues/{key_or_id}/release", post(release_issue))
         .route("/issues/{key_or_id}/dod", post(add_dod))
         .route("/dod/{dod_id}", patch(toggle_dod).delete(delete_dod))
+        .route("/retro", get(list_retro).post(create_retro))
+        .route("/retro/{retro_id}", delete(delete_retro))
+        .route("/retro/{retro_id}/vote", post(vote_retro))
+        .route("/retro/{retro_id}/convert", post(convert_retro))
+        .route("/webhooks/github", post(github_webhook))
         .route("/export", get(export_workspace));
 
     // shortcut: permissive CORS for local Vite dev proxy; restrict origin when adding OIDC auth.
@@ -351,6 +366,190 @@ async fn export_workspace(State(state): State<AppState>) -> ApiResult<kvikk_core
     Ok(Json(state.store.export_workspace().await?))
 }
 
+async fn project_health(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> ApiResult<kvikk_core::FlowHealth> {
+    Ok(Json(state.store.project_health(&project_id).await?))
+}
+
+async fn list_retro(
+    State(state): State<AppState>,
+    Query(q): Query<RetroListQuery>,
+) -> ApiResult<Vec<kvikk_core::RetroItem>> {
+    let project_id = match q.project_id {
+        Some(id) => id,
+        None => state.store.ensure_default_project().await?.id,
+    };
+    Ok(Json(
+        state
+            .store
+            .list_retro_items(&project_id, q.sprint_id.as_deref())
+            .await?,
+    ))
+}
+
+async fn create_retro(
+    State(state): State<AppState>,
+    Json(input): Json<CreateRetroInput>,
+) -> ApiResult<kvikk_core::RetroItem> {
+    let item = state.store.create_retro_item(input).await?;
+    state.notify("retro_created");
+    Ok(Json(item))
+}
+
+async fn vote_retro(
+    State(state): State<AppState>,
+    Path(retro_id): Path<String>,
+) -> ApiResult<kvikk_core::RetroItem> {
+    let item = state.store.vote_retro_item(&retro_id).await?;
+    state.notify("retro_voted");
+    Ok(Json(item))
+}
+
+async fn delete_retro(
+    State(state): State<AppState>,
+    Path(retro_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    state.store.delete_retro_item(&retro_id).await?;
+    state.notify("retro_deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn convert_retro(
+    State(state): State<AppState>,
+    Path(retro_id): Path<String>,
+) -> ApiResult<kvikk_core::IssueDetail> {
+    let detail = state.store.convert_retro_to_issue(&retro_id).await?;
+    state.notify("retro_converted");
+    Ok(Json(detail))
+}
+
+/// GitHub PR webhook auto-transitions:
+/// - PR opened / ready_for_review -> in_review
+/// - PR closed + merged -> done
+///
+/// Verifies X-Hub-Signature-256 when KVIKK_GITHUB_WEBHOOK_SECRET is configured.
+async fn github_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Value> {
+    if let Ok(secret) = std::env::var("KVIKK_GITHUB_WEBHOOK_SECRET")
+        && !secret.is_empty()
+    {
+        let sig_hdr = headers
+            .get("x-hub-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("sha256="))
+            .ok_or_else(|| KvikkError::Forbidden("missing x-hub-signature-256".into()))?;
+
+        let provided = hex::decode(sig_hdr)
+            .map_err(|_| KvikkError::Forbidden("malformed webhook signature".into()))?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+            .map_err(|_| KvikkError::Forbidden("invalid webhook secret".into()))?;
+        mac.update(&body);
+        mac.verify_slice(&provided)
+            .map_err(|_| KvikkError::Forbidden("invalid webhook signature".into()))?;
+    }
+
+    let event = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if event != "pull_request" {
+        return Ok(Json(json!({ "ignored": true, "event": event })));
+    }
+
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|e| KvikkError::Validation(format!("invalid json: {e}")))?;
+
+    let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+    let pr = payload.get("pull_request");
+    let merged = pr
+        .and_then(|p| p.get("merged"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let target_status = match (action, merged) {
+        ("opened" | "ready_for_review", _) => Some(IssueStatus::InReview),
+        ("closed", true) => Some(IssueStatus::Done),
+        _ => None,
+    };
+
+    let Some(next_status) = target_status else {
+        return Ok(Json(json!({ "updated": [] })));
+    };
+
+    let combined = format!(
+        "{} {} {}",
+        pr.and_then(|p| p.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        pr.and_then(|p| p.get("body"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        pr.and_then(|p| p.get("head"))
+            .and_then(|h| h.get("ref"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+
+    let mut updated = Vec::new();
+    for key in extract_issue_keys(&combined) {
+        if state
+            .store
+            .update_issue(
+                &key,
+                UpdateIssueInput {
+                    title: None,
+                    description: None,
+                    status: Some(next_status),
+                    priority: None,
+                    sprint_id: None,
+                    assignee_dev: None,
+                    assignee_reviewer: None,
+                    assignee_qa: None,
+                    expected_updated_at: None,
+                    actor: Some("github-pr".into()),
+                },
+                false,
+            )
+            .await
+            .is_ok()
+        {
+            updated.push(key);
+        }
+    }
+
+    if !updated.is_empty() {
+        state.notify("github_pr");
+    }
+
+    Ok(Json(json!({ "updated": updated, "status": next_status })))
+}
+
+fn extract_issue_keys(text: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let Some((prefix, num)) = raw.split_once('-') else {
+            continue;
+        };
+        if !prefix.is_empty()
+            && prefix.len() <= 8
+            && prefix.chars().all(|c| c.is_ascii_alphanumeric())
+            && !num.is_empty()
+            && num.chars().all(|c| c.is_ascii_digit())
+        {
+            let normalized = format!("{}-{num}", prefix.to_ascii_uppercase());
+            if !keys.contains(&normalized) {
+                keys.push(normalized);
+            }
+        }
+    }
+    keys
+}
+
 async fn serve_spa(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let asset = if !path.is_empty() {
@@ -373,5 +572,16 @@ async fn serve_spa(uri: Uri) -> Response {
                 .into_response()
         }
         None => (StatusCode::NOT_FOUND, "UI bundle missing").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_issue_keys;
+
+    #[test]
+    fn extracts_deduplicated_issue_keys_from_pr_text() {
+        let keys = extract_issue_keys("feat/kvk-12-wal: Closes KVK-12 and fixes API-4");
+        assert_eq!(keys, vec!["KVK-12", "API-4"]);
     }
 }

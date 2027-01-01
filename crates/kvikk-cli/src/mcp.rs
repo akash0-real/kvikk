@@ -161,6 +161,11 @@ fn tool_definitions(read_only: bool) -> Vec<Value> {
                 "required": ["query"]
             }
         }),
+        json!({
+            "name": "query_aging_wip",
+            "description": "Return project cycle-time SLE percentiles (50/85/95), carryover rate, and aging WIP tickets.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
     ];
 
     if !read_only {
@@ -263,6 +268,13 @@ async fn call_tool(
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "items": items }))
+        }
+        "query_aging_wip" => {
+            let health = store
+                .project_health(project_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(health).unwrap_or_default())
         }
         "claim_ticket" | "verify_dod_item" | "update_ticket_status" | "create_triage_item"
             if read_only =>
