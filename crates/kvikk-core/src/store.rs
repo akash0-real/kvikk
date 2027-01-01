@@ -1904,6 +1904,146 @@ impl KvikkStore {
         Ok(summary)
     }
 
+    /// Upserts an OIDC / GitHub OAuth2 user strictly by (provider, subject) and creates a 7-day SQLite session.
+    pub async fn upsert_user_and_session(
+        &self,
+        provider: &str,
+        subject: &str,
+        email: Option<&str>,
+        name: &str,
+    ) -> Result<(User, String)> {
+        let now = now_ms();
+        let expires_at = now + 7 * 86_400_000;
+        let display_name = if name.trim().is_empty() {
+            email.unwrap_or(subject).to_string()
+        } else {
+            name.trim().to_string()
+        };
+
+        let mut tx = self.writer.begin().await?;
+        let existing_id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM users WHERE provider = ? AND subject = ?")
+                .bind(provider)
+                .bind(subject)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        let user_id = match existing_id {
+            Some(id) => {
+                sqlx::query("UPDATE users SET email = COALESCE(?, email), name = ? WHERE id = ?")
+                    .bind(email)
+                    .bind(&display_name)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                id
+            }
+            None => {
+                let id = Uuid::new_v4().to_string();
+                sqlx::query(
+                    "INSERT INTO users (id, provider, subject, email, name, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(provider)
+                .bind(subject)
+                .bind(email)
+                .bind(&display_name)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                id
+            }
+        };
+
+        let session_id = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&session_id)
+        .bind(&user_id)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let user = User {
+            id: user_id,
+            provider: provider.to_string(),
+            subject: subject.to_string(),
+            email: email.map(str::to_string),
+            name: display_name,
+            created_at: now,
+        };
+        Ok((user, session_id))
+    }
+
+    pub async fn get_session_user(&self, session_id: &str) -> Result<Option<User>> {
+        let now = now_ms();
+        let row = sqlx::query(
+            "SELECT u.id, u.provider, u.subject, u.email, u.name, u.created_at \
+             FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.id = ? AND s.expires_at > ?",
+        )
+        .bind(session_id)
+        .bind(now)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.map(|r| User {
+            id: r.get("id"),
+            provider: r.get("provider"),
+            subject: r.get("subject"),
+            email: r.get("email"),
+            name: r.get("name"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    pub async fn revoke_session(&self, session_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn import_jira_json(&self, project_id: &str, raw: &str) -> Result<usize> {
+        let tickets = crate::importers::parse_jira_json(raw)?;
+        let mut count = 0usize;
+        for t in tickets {
+            let pts = t.story_points;
+            let input = crate::importers::into_create_input(project_id, t, "jira-import");
+            let created = self.create_issue(input).await?;
+            if let Some(p) = pts {
+                let _ = self
+                    .set_poker_state(&created.issue.id, false, false, Some(p))
+                    .await;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub async fn import_linear_csv(&self, project_id: &str, raw: &str) -> Result<usize> {
+        let tickets = crate::importers::parse_linear_csv(raw)?;
+        let mut count = 0usize;
+        for t in tickets {
+            let pts = t.story_points;
+            let input = crate::importers::into_create_input(project_id, t, "linear-import");
+            let created = self.create_issue(input).await?;
+            if let Some(p) = pts {
+                let _ = self
+                    .set_poker_state(&created.issue.id, false, false, Some(p))
+                    .await;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub async fn add_comment(
         &self,
         key_or_id: &str,
@@ -2052,7 +2192,22 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
             body TEXT NOT NULL, \
             created_at INTEGER NOT NULL \
         ); \
-        CREATE INDEX IF NOT EXISTS idx_comments_issue ON issue_comments(issue_id, created_at);",
+        CREATE INDEX IF NOT EXISTS idx_comments_issue ON issue_comments(issue_id, created_at); \
+        CREATE TABLE IF NOT EXISTS users ( \
+            id TEXT PRIMARY KEY NOT NULL, \
+            provider TEXT NOT NULL, \
+            subject TEXT NOT NULL, \
+            email TEXT, \
+            name TEXT NOT NULL, \
+            created_at INTEGER NOT NULL, \
+            UNIQUE(provider, subject) \
+        ); \
+        CREATE TABLE IF NOT EXISTS sessions ( \
+            id TEXT PRIMARY KEY NOT NULL, \
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, \
+            expires_at INTEGER NOT NULL, \
+            created_at INTEGER NOT NULL \
+        );",
     )
     .execute(pool)
     .await?;

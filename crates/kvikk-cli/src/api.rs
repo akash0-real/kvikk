@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use hmac::{Hmac, Mac};
@@ -25,6 +25,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::auth::{self, AuthConfig, OAuthCallbackQuery};
 use crate::mcp::{self, RpcRequest};
 
 #[derive(Embed)]
@@ -35,7 +36,7 @@ struct WebAssets;
 struct AppState {
     store: KvikkStore,
     tx: broadcast::Sender<String>,
-    api_token: Option<String>,
+    auth: AuthConfig,
 }
 
 impl AppState {
@@ -138,15 +139,8 @@ struct LoginBody {
 
 pub fn router(store: KvikkStore) -> Router {
     let (tx, _) = broadcast::channel(64);
-    let api_token = std::env::var("KVIKK_API_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let state = AppState {
-        store,
-        tx,
-        api_token,
-    };
+    let auth = AuthConfig::from_env();
+    let state = AppState { store, tx, auth };
 
     let protected_api = Router::new()
         .route("/events", get(sse_events))
@@ -183,6 +177,10 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/auth/status", get(auth_status))
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
+        .route("/auth/github", get(auth_github_start))
+        .route("/auth/github/callback", get(auth_github_callback))
+        .route("/auth/oidc", get(auth_oidc_start))
+        .route("/auth/oidc/callback", get(auth_oidc_callback))
         .route("/webhooks/github", post(github_webhook));
 
     let mcp_routes = Router::new()
@@ -206,33 +204,40 @@ fn session_cookie_value(token: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-fn is_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(bearer) = auth.strip_prefix("Bearer ")
-        && bearer == expected_token
-    {
-        return true;
+async fn resolve_auth(state: &AppState, headers: &HeaderMap) -> (bool, Option<kvikk_core::User>) {
+    if !state.auth.any_auth_enabled() {
+        return (true, None);
     }
 
-    let expected_sig = session_cookie_value(expected_token);
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie_hdr.split(';') {
-            if let Some(val) = part.trim().strip_prefix("kvikk_session=")
-                && val == expected_sig
-            {
-                return true;
-            }
+    if let Some(ref expected) = state.auth.api_token {
+        if let Some(auth_hdr) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            && let Some(bearer) = auth_hdr.strip_prefix("Bearer ")
+            && bearer == expected
+        {
+            return (true, None);
+        }
+
+        if let Some(cookie) = auth::extract_cookie(headers, "kvikk_session")
+            && cookie == session_cookie_value(expected)
+        {
+            return (true, None);
         }
     }
-    false
+
+    if let Some(sid) = auth::extract_cookie(headers, "kvikk_uid")
+        && let Ok(Some(user)) = state.store.get_session_user(&sid).await
+    {
+        return (true, Some(user));
+    }
+
+    (false, None)
 }
 
 async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if let Some(ref token) = state.api_token
-        && !is_authorized(req.headers(), token)
-    {
+    let (ok, _) = resolve_auth(&state, req.headers()).await;
+    if !ok {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "authentication required" })),
@@ -243,17 +248,19 @@ async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -
 }
 
 async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    match &state.api_token {
-        None => Json(json!({ "auth_enabled": false, "authenticated": true })),
-        Some(token) => Json(json!({
-            "auth_enabled": true,
-            "authenticated": is_authorized(&headers, token)
-        })),
-    }
+    let (authenticated, user) = resolve_auth(&state, &headers).await;
+    Json(json!({
+        "auth_enabled": state.auth.any_auth_enabled(),
+        "authenticated": authenticated,
+        "token_enabled": state.auth.api_token.is_some(),
+        "github_enabled": state.auth.github_enabled(),
+        "oidc_enabled": state.auth.oidc_enabled(),
+        "user": user
+    }))
 }
 
 async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
-    let Some(ref expected) = state.api_token else {
+    let Some(ref expected) = state.auth.api_token else {
         return Json(json!({ "authenticated": true })).into_response();
     };
     if body.token != *expected {
@@ -272,15 +279,132 @@ async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginBody>) 
         .into_response()
 }
 
-async fn auth_logout() -> Response {
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(sid) = auth::extract_cookie(&headers, "kvikk_uid") {
+        let _ = state.store.revoke_session(&sid).await;
+    }
     (
-        [(
-            header::SET_COOKIE,
-            "kvikk_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-        )],
+        [
+            (
+                header::SET_COOKIE,
+                "kvikk_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+            ),
+            (
+                header::SET_COOKIE,
+                "kvikk_uid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+            ),
+        ],
         Json(json!({ "authenticated": false })),
     )
         .into_response()
+}
+
+async fn auth_github_start(State(state): State<AppState>) -> Response {
+    let Some(ref client_id) = state.auth.github_client_id else {
+        return (StatusCode::NOT_FOUND, "GitHub OAuth not configured").into_response();
+    };
+    let oauth_state = auth::new_oauth_state();
+    let redirect_uri = format!("{}/api/auth/github/callback", state.auth.public_url);
+    let url = format!(
+        "https://github.com/login/oauth/authorize?client_id={client_id}&redirect_uri={redirect_uri}&scope=read:user%20user:email&state={oauth_state}"
+    );
+    let cookie =
+        format!("kvikk_oauth_state={oauth_state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600");
+    ([(header::SET_COOKIE, cookie)], Redirect::temporary(&url)).into_response()
+}
+
+async fn auth_github_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let expected = auth::extract_cookie(&headers, "kvikk_oauth_state");
+    if expected.as_deref() != Some(q.state.as_str()) {
+        return (StatusCode::FORBIDDEN, "invalid OAuth state").into_response();
+    }
+    match auth::exchange_github_code(&state.auth, &q.code).await {
+        Ok((sub, email, name)) => {
+            match state
+                .store
+                .upsert_user_and_session("github", &sub, email.as_deref(), &name)
+                .await
+            {
+                Ok((_, sid)) => {
+                    let uid_cookie =
+                        format!("kvikk_uid={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
+                    let clear_state =
+                        "kvikk_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".to_string();
+                    (
+                        [
+                            (header::SET_COOKIE, uid_cookie),
+                            (header::SET_COOKIE, clear_state),
+                        ],
+                        Redirect::temporary("/"),
+                    )
+                        .into_response()
+                }
+                Err(e) => AppError(e).into_response(),
+            }
+        }
+        Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
+    }
+}
+
+async fn auth_oidc_start(State(state): State<AppState>) -> Response {
+    let (Some(issuer), Some(client_id)) = (&state.auth.oidc_issuer, &state.auth.oidc_client_id)
+    else {
+        return (StatusCode::NOT_FOUND, "OIDC not configured").into_response();
+    };
+    let disc = match auth::discover_oidc(issuer).await {
+        Ok(d) => d,
+        Err(msg) => return (StatusCode::BAD_GATEWAY, msg).into_response(),
+    };
+    let oauth_state = auth::new_oauth_state();
+    let redirect_uri = format!("{}/api/auth/oidc/callback", state.auth.public_url);
+    let url = format!(
+        "{}?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=openid%20profile%20email&state={oauth_state}",
+        disc.authorization_endpoint
+    );
+    let cookie =
+        format!("kvikk_oauth_state={oauth_state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600");
+    ([(header::SET_COOKIE, cookie)], Redirect::temporary(&url)).into_response()
+}
+
+async fn auth_oidc_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let expected = auth::extract_cookie(&headers, "kvikk_oauth_state");
+    if expected.as_deref() != Some(q.state.as_str()) {
+        return (StatusCode::FORBIDDEN, "invalid OAuth state").into_response();
+    }
+    match auth::exchange_oidc_code(&state.auth, &q.code).await {
+        Ok((issuer, sub, email, name)) => {
+            match state
+                .store
+                .upsert_user_and_session(&issuer, &sub, email.as_deref(), &name)
+                .await
+            {
+                Ok((_, sid)) => {
+                    let uid_cookie =
+                        format!("kvikk_uid={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
+                    let clear_state =
+                        "kvikk_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".to_string();
+                    (
+                        [
+                            (header::SET_COOKIE, uid_cookie),
+                            (header::SET_COOKIE, clear_state),
+                        ],
+                        Redirect::temporary("/"),
+                    )
+                        .into_response()
+                }
+                Err(e) => AppError(e).into_response(),
+            }
+        }
+        Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
+    }
 }
 
 async fn add_comment(

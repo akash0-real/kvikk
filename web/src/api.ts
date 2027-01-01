@@ -394,7 +394,14 @@ export const api = {
     }),
 
   authStatus: () =>
-    req<{ auth_enabled: boolean; authenticated: boolean }>('/api/auth/status'),
+    req<{
+      auth_enabled: boolean;
+      authenticated: boolean;
+      token_enabled: boolean;
+      github_enabled: boolean;
+      oidc_enabled: boolean;
+      user: { id: string; name: string; email: string | null; provider: string } | null;
+    }>('/api/auth/status'),
 
   authLogin: (token: string) =>
     req<{ authenticated: boolean }>('/api/auth/login', {

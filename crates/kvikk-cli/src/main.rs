@@ -1,4 +1,5 @@
 mod api;
+mod auth;
 mod cli;
 mod mcp;
 
@@ -83,6 +84,10 @@ enum Commands {
     Export,
     /// Import a previously exported JSON workspace snapshot
     Import { file: PathBuf },
+    /// Import issues from a Jira JSON export (converts Atlassian ADF to Markdown)
+    ImportJira { file: PathBuf },
+    /// Import issues from a Linear CSV export
+    ImportLinear { file: PathBuf },
     /// Print an auto-generated async daily standup digest in Markdown
     Standup {
         #[arg(long, default_value_t = 24)]
@@ -179,6 +184,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "Imported {} project(s), {} sprint(s), {} issue(s), {} DoD item(s)",
                 summary.projects, summary.sprints, summary.issues, summary.dod_items
+            );
+        }
+        Commands::ImportJira { file } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let count = store.import_jira_json(&default_project.id, &raw).await?;
+            println!(
+                "Imported {count} Jira issue(s) into {}",
+                default_project.key
+            );
+        }
+        Commands::ImportLinear { file } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let count = store.import_linear_csv(&default_project.id, &raw).await?;
+            println!(
+                "Imported {count} Linear issue(s) into {}",
+                default_project.key
             );
         }
         Commands::Standup { hours } => {

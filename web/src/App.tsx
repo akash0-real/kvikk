@@ -453,37 +453,52 @@ export function App() {
   if (authQuery.data?.auth_enabled && !authQuery.data.authenticated) {
     return (
       <div className="login-shell">
-        <form
-          className="login-box"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (loginToken.trim()) loginMut.mutate();
-          }}
-        >
+        <div className="login-box">
           <div className="login-head">
             <img src="/icon.svg" alt="" className="brand-mark" />
             <h1>Kvikk</h1>
           </div>
-          <div className="field">
-            <label htmlFor="kvikk-token">Workspace access token</label>
-            <input
-              id="kvikk-token"
-              type="password"
-              autoFocus
-              required
-              value={loginToken}
-              onChange={(e) => setLoginToken(e.target.value)}
-              placeholder="Enter KVIKK_API_TOKEN"
-            />
-          </div>
-          <button
-            type="submit"
-            className="btn-primary"
-            disabled={loginMut.isPending}
-          >
-            Unlock workspace
-          </button>
-        </form>
+
+          {authQuery.data.github_enabled ? (
+            <a href="/api/auth/github" className="btn-primary" style={{ textAlign: 'center', lineHeight: '32px', textDecoration: 'none' }}>
+              Sign in with GitHub
+            </a>
+          ) : null}
+
+          {authQuery.data.oidc_enabled ? (
+            <a href="/api/auth/oidc" className="btn-ghost" style={{ textAlign: 'center', lineHeight: '32px', textDecoration: 'none' }}>
+              Sign in with SSO (OIDC)
+            </a>
+          ) : null}
+
+          {authQuery.data.token_enabled ? (
+            <form
+              className="field"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (loginToken.trim()) loginMut.mutate();
+              }}
+            >
+              <label htmlFor="kvikk-token">Workspace access token</label>
+              <input
+                id="kvikk-token"
+                type="password"
+                autoFocus
+                required
+                value={loginToken}
+                onChange={(e) => setLoginToken(e.target.value)}
+                placeholder="Enter KVIKK_API_TOKEN"
+              />
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={loginMut.isPending}
+              >
+                Unlock with token
+              </button>
+            </form>
+          ) : null}
+        </div>
         {toast ? (
           <div className="toast" role="status" aria-live="polite">
             {toast}
@@ -582,6 +597,9 @@ export function App() {
           >
             {scheme === 'dark' ? 'Light' : 'Dark'}
           </button>
+          {authQuery.data?.user ? (
+            <span className="issue-key">{authQuery.data.user.name}</span>
+          ) : null}
           {authQuery.data?.auth_enabled ? (
             <button
               type="button"
