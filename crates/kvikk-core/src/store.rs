@@ -718,7 +718,7 @@ impl KvikkStore {
             .await?;
 
             let fresh = rank::even_ranks(ids.len());
-            for (id, r) in ids.into_iter().zip(fresh.into_iter()) {
+            for (id, r) in ids.into_iter().zip(fresh) {
                 sqlx::query("UPDATE issues SET rank = ? WHERE id = ?")
                     .bind(&r)
                     .bind(&id)
