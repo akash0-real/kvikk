@@ -1,5 +1,9 @@
+use std::convert::Infallible;
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, Uri, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -9,13 +13,30 @@ use kvikk_core::{
 };
 use rust_embed::Embed;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
+
+use crate::mcp::{self, RpcRequest};
 
 #[derive(Embed)]
 #[folder = "../../web/dist/"]
 struct WebAssets;
+
+#[derive(Clone)]
+struct AppState {
+    store: KvikkStore,
+    tx: broadcast::Sender<String>,
+}
+
+impl AppState {
+    fn notify(&self, kind: &str) {
+        let _ = self.tx.send(json!({ "kind": kind }).to_string());
+    }
+}
 
 struct AppError(KvikkError);
 
@@ -73,8 +94,12 @@ struct ClaimBody {
 }
 
 pub fn router(store: KvikkStore) -> Router {
+    let (tx, _) = broadcast::channel(64);
+    let state = AppState { store, tx };
+
     let api = Router::new()
         .route("/health", get(health))
+        .route("/events", get(sse_events))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{project_id}/sprints", get(list_sprints))
         .route("/sprints", post(create_sprint))
@@ -89,81 +114,131 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/dod/{dod_id}", patch(toggle_dod).delete(delete_dod))
         .route("/export", get(export_workspace));
 
-    // shortcut: permissive CORS for local Vite dev proxy; restrict origin in Phase 2 self-hosted mode.
+    // shortcut: permissive CORS for local Vite dev proxy; restrict origin when adding OIDC auth.
     Router::new()
         .nest("/api", api)
+        .route("/mcp", post(mcp_http_rw))
+        .route("/mcp/readonly", post(mcp_http_ro))
         .fallback(serve_spa)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .with_state(store)
+        .with_state(state)
 }
 
 pub async fn serve(store: KvikkStore, host: &str, port: u16) -> Result<(), std::io::Error> {
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("Kvikk running at http://{addr}");
+    tracing::info!("Kvikk running at http://{addr} (SSE: /api/events, MCP: /mcp & /mcp/readonly)");
     axum::serve(listener, router(store)).await
 }
 
-async fn health() -> Json<serde_json::Value> {
+async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
 }
 
-async fn list_projects(State(store): State<KvikkStore>) -> ApiResult<Vec<kvikk_core::Project>> {
-    Ok(Json(store.list_projects().await?))
+async fn sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(data) => Some(Ok(Event::default().event("kvikk").data(data))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("ping"),
+    )
+}
+
+async fn mcp_http_rw(State(state): State<AppState>, Json(req): Json<RpcRequest>) -> Response {
+    handle_mcp_http(state, req, false).await
+}
+
+async fn mcp_http_ro(State(state): State<AppState>, Json(req): Json<RpcRequest>) -> Response {
+    handle_mcp_http(state, req, true).await
+}
+
+async fn handle_mcp_http(state: AppState, req: RpcRequest, read_only: bool) -> Response {
+    let project = match state.store.ensure_default_project().await {
+        Ok(p) => p,
+        Err(e) => return AppError(e).into_response(),
+    };
+    let is_write = !read_only && req.method == "tools/call";
+    match mcp::dispatch_http(&state.store, &project.id, read_only, req).await {
+        Some(payload) => {
+            if is_write {
+                state.notify("mcp_update");
+            }
+            Json(payload).into_response()
+        }
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn list_projects(State(state): State<AppState>) -> ApiResult<Vec<kvikk_core::Project>> {
+    Ok(Json(state.store.list_projects().await?))
 }
 
 async fn create_project(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Json(input): Json<CreateProjectInput>,
 ) -> ApiResult<kvikk_core::Project> {
-    Ok(Json(store.create_project(input).await?))
+    let proj = state.store.create_project(input).await?;
+    state.notify("project_created");
+    Ok(Json(proj))
 }
 
 async fn list_sprints(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(project_id): Path<String>,
 ) -> ApiResult<Vec<kvikk_core::Sprint>> {
-    Ok(Json(store.list_sprints(&project_id).await?))
+    Ok(Json(state.store.list_sprints(&project_id).await?))
 }
 
 async fn create_sprint(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Json(input): Json<CreateSprintInput>,
 ) -> ApiResult<kvikk_core::Sprint> {
-    Ok(Json(store.create_sprint(input).await?))
+    let sprint = state.store.create_sprint(input).await?;
+    state.notify("sprint_created");
+    Ok(Json(sprint))
 }
 
 async fn start_sprint(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(sprint_id): Path<String>,
 ) -> ApiResult<kvikk_core::Sprint> {
-    Ok(Json(store.start_sprint(&sprint_id).await?))
+    let sprint = state.store.start_sprint(&sprint_id).await?;
+    state.notify("sprint_started");
+    Ok(Json(sprint))
 }
 
 async fn complete_sprint(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(sprint_id): Path<String>,
     body: Option<Json<CompleteSprintBody>>,
-) -> ApiResult<serde_json::Value> {
+) -> ApiResult<Value> {
     let next_id = body.and_then(|b| b.0.next_sprint_id);
-    let rolled = store
+    let rolled = state
+        .store
         .complete_sprint(&sprint_id, next_id.as_deref())
         .await?;
+    state.notify("sprint_completed");
     Ok(Json(json!({ "rolled_over": rolled })))
 }
 
 async fn list_issues(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Query(q): Query<ListIssuesQuery>,
 ) -> ApiResult<Vec<kvikk_core::Issue>> {
     let project_id = match q.project_id {
         Some(id) => id,
-        None => store.ensure_default_project().await?.id,
+        None => state.store.ensure_default_project().await?.id,
     };
 
     if let Some(search) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Ok(Json(store.search_issues(&project_id, search).await?));
+        return Ok(Json(state.store.search_issues(&project_id, search).await?));
     }
 
     let status = match q.status.as_deref() {
@@ -175,93 +250,105 @@ async fn list_issues(
     };
 
     Ok(Json(
-        store
+        state
+            .store
             .list_issues(&project_id, status, q.sprint_id.as_deref(), q.backlog)
             .await?,
     ))
 }
 
 async fn create_issue(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Json(input): Json<CreateIssueInput>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
-    Ok(Json(store.create_issue(input).await?))
+    let detail = state.store.create_issue(input).await?;
+    state.notify("issue_created");
+    Ok(Json(detail))
 }
 
 async fn get_issue(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(key_or_id): Path<String>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
-    Ok(Json(store.get_issue_by_key_or_id(&key_or_id).await?))
+    Ok(Json(state.store.get_issue_by_key_or_id(&key_or_id).await?))
 }
 
 async fn update_issue(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(key_or_id): Path<String>,
     Json(input): Json<UpdateIssueInput>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
-    Ok(Json(store.update_issue(&key_or_id, input, false).await?))
+    let detail = state.store.update_issue(&key_or_id, input, false).await?;
+    state.notify("issue_updated");
+    Ok(Json(detail))
 }
 
 async fn move_issue(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(key_or_id): Path<String>,
     Json(input): Json<MoveIssueInput>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
-    Ok(Json(store.move_issue(&key_or_id, input).await?))
+    let detail = state.store.move_issue(&key_or_id, input).await?;
+    state.notify("issue_moved");
+    Ok(Json(detail))
 }
 
 async fn claim_issue(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(key_or_id): Path<String>,
     Json(body): Json<ClaimBody>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
-    Ok(Json(
-        store
-            .claim_ticket(&key_or_id, &body.agent, body.ttl_ms)
-            .await?,
-    ))
+    let detail = state
+        .store
+        .claim_ticket(&key_or_id, &body.agent, body.ttl_ms)
+        .await?;
+    state.notify("issue_claimed");
+    Ok(Json(detail))
 }
 
 async fn release_issue(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(key_or_id): Path<String>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
-    Ok(Json(store.release_lease(&key_or_id, "human").await?))
+    let detail = state.store.release_lease(&key_or_id, "human").await?;
+    state.notify("issue_released");
+    Ok(Json(detail))
 }
 
 async fn add_dod(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(key_or_id): Path<String>,
     Json(body): Json<AddDodBody>,
 ) -> ApiResult<kvikk_core::DodItem> {
-    Ok(Json(store.add_dod_item(&key_or_id, &body.label).await?))
+    let item = state.store.add_dod_item(&key_or_id, &body.label).await?;
+    state.notify("dod_added");
+    Ok(Json(item))
 }
 
 async fn toggle_dod(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(dod_id): Path<String>,
     Json(body): Json<ToggleDodBody>,
 ) -> ApiResult<kvikk_core::DodItem> {
-    Ok(Json(
-        store
-            .toggle_dod_item(&dod_id, body.checked, body.proof, "human", false)
-            .await?,
-    ))
+    let item = state
+        .store
+        .toggle_dod_item(&dod_id, body.checked, body.proof, "human", false)
+        .await?;
+    state.notify("dod_toggled");
+    Ok(Json(item))
 }
 
 async fn delete_dod(
-    State(store): State<KvikkStore>,
+    State(state): State<AppState>,
     Path(dod_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    store.delete_dod_item(&dod_id).await?;
+    state.store.delete_dod_item(&dod_id).await?;
+    state.notify("dod_deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn export_workspace(
-    State(store): State<KvikkStore>,
-) -> ApiResult<kvikk_core::WorkspaceExport> {
-    Ok(Json(store.export_workspace().await?))
+async fn export_workspace(State(state): State<AppState>) -> ApiResult<kvikk_core::WorkspaceExport> {
+    Ok(Json(state.store.export_workspace().await?))
 }
 
 async fn serve_spa(uri: Uri) -> Response {
