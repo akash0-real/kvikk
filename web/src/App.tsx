@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, type IssuePriority, type IssueStatus } from './api';
 import { BoardView } from './components/BoardView';
+import { HealthView } from './components/HealthView';
 import { IssueDetailModal } from './components/IssueDetailModal';
 import { ModalDialog } from './components/ModalDialog';
+import { RetroView } from './components/RetroView';
 
-type WorkspaceTab = 'board' | 'backlog' | 'triage';
+type WorkspaceTab = 'board' | 'backlog' | 'triage' | 'retro' | 'health';
 
 function useColorSchemeToggle() {
   const getResolved = () => {
@@ -118,6 +120,8 @@ export function App() {
       qc.invalidateQueries({ queryKey: ['sprints'] });
       qc.invalidateQueries({ queryKey: ['issues'] });
       qc.invalidateQueries({ queryKey: ['issue'] });
+      qc.invalidateQueries({ queryKey: ['retro'] });
+      qc.invalidateQueries({ queryKey: ['health'] });
     });
     return () => es.close();
   }, [qc]);
@@ -273,6 +277,10 @@ export function App() {
         setTab('backlog');
       } else if (e.key === '3') {
         setTab('triage');
+      } else if (e.key === '4') {
+        setTab('retro');
+      } else if (e.key === '5') {
+        setTab('health');
       } else if (tab === 'triage' && triageIssues.length > 0) {
         const clamped = Math.min(triageCursor, triageIssues.length - 1);
         const current = triageIssues[clamped];
@@ -391,6 +399,22 @@ export function App() {
             >
               Triage <span className="count-num">{triageIssues.length}</span>
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'retro'}
+              onClick={() => setTab('retro')}
+            >
+              Retro
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'health'}
+              onClick={() => setTab('health')}
+            >
+              Health
+            </button>
           </div>
         </div>
 
@@ -432,7 +456,11 @@ export function App() {
                 : 'Active board'
               : tab === 'backlog'
                 ? 'Backlog'
-                : 'Triage inbox'}
+                : tab === 'triage'
+                  ? 'Triage inbox'
+                  : tab === 'retro'
+                    ? 'Sprint retrospective'
+                    : 'Flow health'}
             {tab === 'board' && activeSprint?.goal ? (
               <span className="subbar-meta">{activeSprint.goal}</span>
             ) : null}
@@ -583,6 +611,21 @@ export function App() {
               ))
             )}
           </div>
+        ) : null}
+        {tab === 'retro' && projectId ? (
+          <RetroView
+            projectId={projectId}
+            sprintId={activeSprint?.id ?? null}
+            onSelectIssue={setActiveIssueKey}
+            onNotify={notify}
+          />
+        ) : null}
+
+        {tab === 'health' && projectId ? (
+          <HealthView
+            projectId={projectId}
+            onSelectIssue={setActiveIssueKey}
+          />
         ) : null}
       </main>
 
@@ -844,7 +887,7 @@ export function App() {
       ) : null}
 
       <footer className="statusbar">
-        <span>C new ticket · / search · 1 board · 2 backlog · 3 triage</span>
+        <span>C new ticket · / search · 1 board · 2 backlog · 3 triage · 4 retro · 5 health</span>
         <span>
           SQLite WAL · {sseConnected ? 'SSE live' : 'SSE reconnecting'} · MCP /mcp ·{' '}
           <a href="/api/export" download="kvikk-export.json" style={{ color: 'inherit' }}>

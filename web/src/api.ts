@@ -78,6 +78,37 @@ export interface IssueDetail {
   events: IssueEvent[];
 }
 
+export type RetroColumn = 'went_well' | 'needs_work' | 'action_item';
+
+export interface RetroItem {
+  id: string;
+  project_id: string;
+  sprint_id: string | null;
+  column_kind: RetroColumn;
+  body: string;
+  votes: number;
+  converted_issue_key: string | null;
+  created_at: number;
+}
+
+export interface AgingWipItem {
+  key: string;
+  title: string;
+  status: IssueStatus;
+  elapsed_days: number;
+  is_aging: boolean;
+}
+
+export interface FlowHealth {
+  completed_count: number;
+  sle_ready: boolean;
+  p50_days: number | null;
+  p85_days: number | null;
+  p95_days: number | null;
+  carryover_rate: number;
+  aging_wip: AgingWipItem[];
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
@@ -204,4 +235,39 @@ export const api = {
 
   deleteDod: (dodId: string) =>
     req<void>(`/api/dod/${encodeURIComponent(dodId)}`, { method: 'DELETE' }),
+
+  projectHealth: (projectId: string) =>
+    req<FlowHealth>(`/api/projects/${encodeURIComponent(projectId)}/health`),
+
+  listRetro: (projectId: string, sprintId?: string | null) => {
+    const qs = new URLSearchParams({ project_id: projectId });
+    if (sprintId) qs.set('sprint_id', sprintId);
+    return req<RetroItem[]>(`/api/retro?${qs.toString()}`);
+  },
+
+  createRetro: (body: {
+    project_id: string;
+    sprint_id?: string | null;
+    column_kind: RetroColumn;
+    body: string;
+  }) =>
+    req<RetroItem>('/api/retro', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  voteRetro: (retroId: string) =>
+    req<RetroItem>(`/api/retro/${encodeURIComponent(retroId)}/vote`, {
+      method: 'POST',
+    }),
+
+  deleteRetro: (retroId: string) =>
+    req<void>(`/api/retro/${encodeURIComponent(retroId)}`, {
+      method: 'DELETE',
+    }),
+
+  convertRetro: (retroId: string) =>
+    req<IssueDetail>(`/api/retro/${encodeURIComponent(retroId)}/convert`, {
+      method: 'POST',
+    }),
 };
