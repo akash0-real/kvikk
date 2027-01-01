@@ -44,6 +44,10 @@ jobs:
         if: steps.check_cargo.outputs.exists == 'true'
         uses: Swatinem/rust-cache@v2
 
+      - name: Ensure embedded web placeholder exists
+        if: steps.check_cargo.outputs.exists == 'true'
+        run: mkdir -p web/dist && [ -f web/dist/index.html ] || echo "<!doctype html>" > web/dist/index.html
+
       - name: Check formatting
         if: steps.check_cargo.outputs.exists == 'true'
         run: cargo fmt --all -- --check
