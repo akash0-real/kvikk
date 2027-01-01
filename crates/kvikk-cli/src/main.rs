@@ -1,0 +1,138 @@
+mod api;
+mod cli;
+mod mcp;
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use kvikk_core::KvikkStore;
+
+#[derive(Parser)]
+#[command(
+    name = "kvikk",
+    version,
+    about = "Single-binary Scrum tool for humans and AI coding agents"
+)]
+struct Cli {
+    /// Path to the SQLite database file
+    #[arg(long, env = "KVIKK_DB", default_value = "kvikk.db", global = true)]
+    db: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run the embedded web server + REST API
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+    },
+    /// Run the built-in MCP server over stdio for coding agents
+    Mcp {
+        /// Restrict MCP server to read-only tools (mitigates prompt injection)
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Print the next unleased todo ticket
+    Next {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Claim a ticket and move it to in_progress
+    Start {
+        key: String,
+        #[arg(long, default_value = "human")]
+        actor: String,
+    },
+    /// Check off a DoD item on a ticket
+    Check {
+        dod_id: String,
+        #[arg(long)]
+        proof: Option<String>,
+        #[arg(long, default_value = "human")]
+        actor: String,
+    },
+    /// File a new item into the Triage Inbox
+    Triage {
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Export the entire workspace losslessly as JSON
+    Export,
+    /// Print version-synced instructions for coding agents
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Print the agent skill prompt to stdout
+    Show,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    // Never log to stdout in MCP stdio mode (stdout is reserved for JSON-RPC frames).
+    let is_mcp = matches!(cli.command, Commands::Mcp { .. });
+    if !is_mcp {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "kvikk=info,tower_http=info".into()),
+            )
+            .with_writer(std::io::stderr)
+            .init();
+    }
+
+    if let Commands::Skill {
+        action: SkillAction::Show,
+    } = cli.command
+    {
+        cli::print_skill();
+        return Ok(());
+    }
+
+    let store = KvikkStore::open(&cli.db).await?;
+    let default_project = store.ensure_default_project().await?;
+
+    match cli.command {
+        Commands::Serve { host, port } => {
+            api::serve(store, &host, port).await?;
+        }
+        Commands::Mcp { read_only } => {
+            mcp::run_stdio(store, default_project.id, read_only).await?;
+        }
+        Commands::Next { json } => {
+            cli::cmd_next(&store, &default_project.id, json).await?;
+        }
+        Commands::Start { key, actor } => {
+            cli::cmd_start(&store, &key, &actor).await?;
+        }
+        Commands::Check {
+            dod_id,
+            proof,
+            actor,
+        } => {
+            cli::cmd_check(&store, &dod_id, proof, &actor).await?;
+        }
+        Commands::Triage { title, description } => {
+            cli::cmd_triage(&store, &default_project.id, title, description).await?;
+        }
+        Commands::Export => {
+            let dump = store.export_workspace().await?;
+            println!("{}", serde_json::to_string_pretty(&dump)?);
+        }
+        Commands::Skill { .. } => unreachable!(),
+    }
+
+    Ok(())
+}
