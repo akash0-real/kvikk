@@ -73,7 +73,9 @@ impl KvikkStore {
             }
         }
 
-        sqlx::migrate!("./migrations").run(&store.writer).await?;
+        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+            .execute(&store.writer)
+            .await?;
         Ok(store)
     }
 
@@ -87,7 +89,9 @@ impl KvikkStore {
             .connect_with(opts)
             .await?;
 
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+            .execute(&pool)
+            .await?;
         Ok(Self {
             writer: pool.clone(),
             reader: pool,
