@@ -1583,6 +1583,271 @@ impl KvikkStore {
             markdown: md,
         })
     }
+
+    /// Atomically updates status, priority, and/or sprint across multiple tickets in one transaction.
+    pub async fn bulk_update_issues(
+        &self,
+        input: BulkUpdateIssuesInput,
+    ) -> Result<BulkUpdateResult> {
+        if input.keys.is_empty() {
+            return Err(KvikkError::Validation(
+                "at least one ticket key is required".into(),
+            ));
+        }
+
+        let actor = input.actor.unwrap_or_else(|| "human".into());
+        let now = now_ms();
+        let mut tx = self.writer.begin().await?;
+        let mut updated = 0usize;
+
+        for key_or_id in &input.keys {
+            let row = sqlx::query(
+                "SELECT id, project_id, status, priority, sprint_id \
+                 FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
+            )
+            .bind(key_or_id)
+            .bind(key_or_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(r) = row else {
+                continue;
+            };
+
+            let issue_id: String = r.get("id");
+            let project_id: String = r.get("project_id");
+            let old_status: String = r.get("status");
+            let old_priority: String = r.get("priority");
+            let old_sprint_id: Option<String> = r.get("sprint_id");
+
+            let new_status = input
+                .status
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_else(|| old_status.clone());
+            let new_priority = input
+                .priority
+                .map(|p| p.as_str().to_string())
+                .unwrap_or(old_priority);
+            let new_sprint_id = input.sprint_id.clone().unwrap_or(old_sprint_id);
+
+            sqlx::query(
+                "UPDATE issues SET status = ?, priority = ?, sprint_id = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&new_status)
+            .bind(&new_priority)
+            .bind(&new_sprint_id)
+            .bind(now)
+            .bind(&issue_id)
+            .execute(&mut *tx)
+            .await?;
+
+            if new_status != old_status {
+                sqlx::query(
+                    "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+                     VALUES (?, ?, ?, 'status_changed', ?, ?, ?)",
+                )
+                .bind(&project_id)
+                .bind(&issue_id)
+                .bind(&actor)
+                .bind(&old_status)
+                .bind(&new_status)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            updated += 1;
+        }
+
+        tx.commit().await?;
+        Ok(BulkUpdateResult { updated })
+    }
+
+    /// Computes day-by-day remaining issues and story points across a sprint from issue_events.
+    pub async fn sprint_burndown(&self, sprint_id: &str) -> Result<SprintBurndown> {
+        let sprint_row = sqlx::query("SELECT id, name, created_at FROM sprints WHERE id = ?")
+            .bind(sprint_id)
+            .fetch_optional(&self.reader)
+            .await?
+            .ok_or_else(|| KvikkError::NotFound(format!("sprint {sprint_id}")))?;
+
+        let sprint_name: String = sprint_row.get("name");
+        let start_ts: i64 = sprint_row.get("created_at");
+        let now = now_ms();
+
+        let issue_rows = sqlx::query(
+            "SELECT i.id, i.status, COALESCE(i.story_points, 1) AS pts, \
+                    (SELECT MAX(e.occurred_at) FROM issue_events e \
+                     WHERE e.issue_id = i.id AND e.event_type = 'status_changed' AND e.to_value = 'done') AS done_at \
+             FROM issues i \
+             WHERE i.sprint_id = ? AND i.status NOT IN ('triage', 'declined')",
+        )
+        .bind(sprint_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut total_issues = 0i64;
+        let mut completed_issues = 0i64;
+        let mut total_points = 0i64;
+        let mut completed_points = 0i64;
+        let mut items: Vec<(i64, Option<i64>)> = Vec::with_capacity(issue_rows.len());
+
+        for r in issue_rows {
+            let status: String = r.get("status");
+            let pts: i64 = r.get("pts");
+            let done_at: Option<i64> = r.get("done_at");
+            total_issues += 1;
+            total_points += pts;
+            if status == "done" {
+                completed_issues += 1;
+                completed_points += pts;
+                items.push((pts, Some(done_at.unwrap_or(now))));
+            } else {
+                items.push((pts, None));
+            }
+        }
+
+        let elapsed_days = ((now - start_ts).max(0) / 86_400_000).clamp(1, 14);
+        let horizon = elapsed_days.max(5);
+        let mut points = Vec::with_capacity((elapsed_days + 1) as usize);
+
+        for day in 0..=elapsed_days {
+            let cutoff = if day == elapsed_days {
+                now + 1
+            } else {
+                start_ts + (day + 1) * 86_400_000
+            };
+            let mut rem_issues = 0i64;
+            let mut rem_points = 0i64;
+            for (pts, done_ts) in &items {
+                if !done_ts.is_some_and(|t| t <= cutoff) {
+                    rem_issues += 1;
+                    rem_points += *pts;
+                }
+            }
+            let frac = 1.0 - (day as f64) / (horizon as f64);
+            points.push(BurndownPoint {
+                day,
+                remaining_issues: rem_issues,
+                remaining_points: rem_points,
+                ideal_issues: (total_issues as f64 * frac).max(0.0),
+                ideal_points: (total_points as f64 * frac).max(0.0),
+            });
+        }
+
+        Ok(SprintBurndown {
+            sprint_id: sprint_id.to_string(),
+            sprint_name,
+            total_issues,
+            completed_issues,
+            total_points,
+            completed_points,
+            points,
+        })
+    }
+
+    /// Idempotently imports a JSON WorkspaceExport snapshot into SQLite.
+    pub async fn import_workspace(&self, dump: WorkspaceExport) -> Result<ImportSummary> {
+        let mut tx = self.writer.begin().await?;
+        let mut summary = ImportSummary {
+            projects: 0,
+            sprints: 0,
+            issues: 0,
+            dod_items: 0,
+        };
+
+        for p in dump.projects {
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO projects (id, key, name, next_seq, created_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&p.id)
+            .bind(&p.key)
+            .bind(&p.name)
+            .bind(p.next_seq)
+            .bind(p.created_at)
+            .execute(&mut *tx)
+            .await?;
+            summary.projects += res.rows_affected() as usize;
+        }
+
+        for s in dump.sprints {
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO sprints \
+                 (id, project_id, name, goal, status, start_date, end_date, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&s.id)
+            .bind(&s.project_id)
+            .bind(&s.name)
+            .bind(&s.goal)
+            .bind(s.status.as_str())
+            .bind(&s.start_date)
+            .bind(&s.end_date)
+            .bind(s.created_at)
+            .execute(&mut *tx)
+            .await?;
+            summary.sprints += res.rows_affected() as usize;
+        }
+
+        let ranks = rank::even_ranks(dump.issues.len());
+        for (i, fresh_rank) in dump.issues.into_iter().zip(ranks) {
+            let r = if i.rank.is_empty() {
+                fresh_rank
+            } else {
+                i.rank
+            };
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO issues \
+                 (id, project_id, key, sprint_id, status, priority, rank, title, description, \
+                  leased_by, lease_expires_at, assignee_dev, assignee_reviewer, assignee_qa, \
+                  story_points, poker_revealed, carried_count, added_mid_sprint, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&i.id)
+            .bind(&i.project_id)
+            .bind(&i.key)
+            .bind(&i.sprint_id)
+            .bind(i.status.as_str())
+            .bind(i.priority.as_str())
+            .bind(&r)
+            .bind(&i.title)
+            .bind(&i.description)
+            .bind(&i.leased_by)
+            .bind(i.lease_expires_at)
+            .bind(&i.assignee_dev)
+            .bind(&i.assignee_reviewer)
+            .bind(&i.assignee_qa)
+            .bind(i.story_points)
+            .bind(if i.poker_revealed { 1 } else { 0 })
+            .bind(i.carried_count)
+            .bind(if i.added_mid_sprint { 1 } else { 0 })
+            .bind(i.created_at)
+            .bind(i.updated_at)
+            .execute(&mut *tx)
+            .await?;
+            summary.issues += res.rows_affected() as usize;
+        }
+
+        for d in dump.dod_items {
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO dod_items (id, issue_id, label, checked, proof, position, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&d.id)
+            .bind(&d.issue_id)
+            .bind(&d.label)
+            .bind(if d.checked { 1 } else { 0 })
+            .bind(&d.proof)
+            .bind(d.position)
+            .bind(d.created_at)
+            .execute(&mut *tx)
+            .await?;
+            summary.dod_items += res.rows_affected() as usize;
+        }
+
+        tx.commit().await?;
+        Ok(summary)
+    }
 }
 
 fn clean_opt(val: Option<String>) -> Option<String> {
@@ -1854,5 +2119,38 @@ mod tests {
         let digest = store.standup_digest(&proj.id, 24).await.unwrap();
         assert_eq!(digest.in_flight.len(), 1);
         assert!(digest.markdown.contains("KVK-1"));
+
+        // Bulk update + Sprint Burndown + Workspace Export/Import round-trip.
+        let sprint = store
+            .create_sprint(CreateSprintInput {
+                project_id: proj.id.clone(),
+                name: "Sprint 1".into(),
+                goal: "Ship Phase 5".into(),
+                start_date: None,
+                end_date: None,
+            })
+            .await
+            .unwrap();
+        let bulk = store
+            .bulk_update_issues(BulkUpdateIssuesInput {
+                keys: vec!["KVK-1".into(), "KVK-2".into()],
+                status: Some(IssueStatus::Todo),
+                priority: Some(IssuePriority::Urgent),
+                sprint_id: Some(Some(sprint.id.clone())),
+                actor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(bulk.updated, 2);
+
+        let burndown = store.sprint_burndown(&sprint.id).await.unwrap();
+        assert_eq!(burndown.total_issues, 2);
+        assert!(!burndown.points.is_empty());
+
+        let exported = store.export_workspace().await.unwrap();
+        let fresh_store = KvikkStore::open_in_memory().await.unwrap();
+        let imported = fresh_store.import_workspace(exported).await.unwrap();
+        assert_eq!(imported.projects, 1);
+        assert_eq!(imported.issues, 2);
     }
 }

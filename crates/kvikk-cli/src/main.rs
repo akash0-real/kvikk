@@ -64,6 +64,8 @@ enum Commands {
     },
     /// Export the entire workspace losslessly as JSON
     Export,
+    /// Import a previously exported JSON workspace snapshot
+    Import { file: PathBuf },
     /// Print an auto-generated async daily standup digest in Markdown
     Standup {
         #[arg(long, default_value_t = 24)]
@@ -135,6 +137,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Export => {
             let dump = store.export_workspace().await?;
             println!("{}", serde_json::to_string_pretty(&dump)?);
+        }
+        Commands::Import { file } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let dump: kvikk_core::WorkspaceExport = serde_json::from_str(&raw)?;
+            let summary = store.import_workspace(dump).await?;
+            println!(
+                "Imported {} project(s), {} sprint(s), {} issue(s), {} DoD item(s)",
+                summary.projects, summary.sprints, summary.issues, summary.dod_items
+            );
         }
         Commands::Standup { hours } => {
             let digest = store.standup_digest(&default_project.id, hours).await?;

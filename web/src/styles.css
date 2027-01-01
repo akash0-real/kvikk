@@ -824,6 +824,48 @@ dialog.kv-dialog::backdrop {
   line-height: 1.55;
 }
 
+/* Bulk Action Bar, Burndown SVG, and Import Link */
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--rule-strong);
+  background-color: var(--accent-tint);
+  flex-wrap: wrap;
+}
+
+.burndown-panel {
+  border-bottom: 1px solid var(--rule-strong);
+  background-color: var(--surface);
+}
+
+.burndown-body {
+  padding: 14px 18px;
+}
+
+.burndown-svg {
+  width: 100%;
+  max-width: 720px;
+  height: auto;
+  display: block;
+}
+
+.burndown-legend {
+  display: flex;
+  gap: 18px;
+  margin-top: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.import-link {
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 @media (max-width: 960px) {
   .board-grid,
   .retro-grid,

@@ -10,8 +10,9 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use hmac::{Hmac, Mac};
 use kvikk_core::{
-    CreateIssueInput, CreateProjectInput, CreateRetroInput, CreateSprintInput, IssueStatus,
-    KvikkError, KvikkStore, MoveIssueInput, UpdateIssueInput,
+    BulkUpdateIssuesInput, CreateIssueInput, CreateProjectInput, CreateRetroInput,
+    CreateSprintInput, IssueStatus, KvikkError, KvikkStore, MoveIssueInput, UpdateIssueInput,
+    WorkspaceExport,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -136,7 +137,9 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/sprints", post(create_sprint))
         .route("/sprints/{sprint_id}/start", post(start_sprint))
         .route("/sprints/{sprint_id}/complete", post(complete_sprint))
+        .route("/sprints/{sprint_id}/burndown", get(sprint_burndown))
         .route("/issues", get(list_issues).post(create_issue))
+        .route("/issues/bulk", post(bulk_update_issues))
         .route("/issues/{key_or_id}", get(get_issue).patch(update_issue))
         .route("/issues/{key_or_id}/move", post(move_issue))
         .route("/issues/{key_or_id}/claim", post(claim_issue))
@@ -150,7 +153,8 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/retro/{retro_id}/vote", post(vote_retro))
         .route("/retro/{retro_id}/convert", post(convert_retro))
         .route("/webhooks/github", post(github_webhook))
-        .route("/export", get(export_workspace));
+        .route("/export", get(export_workspace))
+        .route("/import", post(import_workspace));
 
     // shortcut: permissive CORS for local Vite dev proxy; restrict origin when adding OIDC auth.
     Router::new()
@@ -385,8 +389,33 @@ async fn delete_dod(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn export_workspace(State(state): State<AppState>) -> ApiResult<kvikk_core::WorkspaceExport> {
+async fn export_workspace(State(state): State<AppState>) -> ApiResult<WorkspaceExport> {
     Ok(Json(state.store.export_workspace().await?))
+}
+
+async fn import_workspace(
+    State(state): State<AppState>,
+    Json(dump): Json<WorkspaceExport>,
+) -> ApiResult<kvikk_core::ImportSummary> {
+    let summary = state.store.import_workspace(dump).await?;
+    state.notify("workspace_imported");
+    Ok(Json(summary))
+}
+
+async fn bulk_update_issues(
+    State(state): State<AppState>,
+    Json(input): Json<BulkUpdateIssuesInput>,
+) -> ApiResult<kvikk_core::BulkUpdateResult> {
+    let result = state.store.bulk_update_issues(input).await?;
+    state.notify("issues_bulk_updated");
+    Ok(Json(result))
+}
+
+async fn sprint_burndown(
+    State(state): State<AppState>,
+    Path(sprint_id): Path<String>,
+) -> ApiResult<kvikk_core::SprintBurndown> {
+    Ok(Json(state.store.sprint_burndown(&sprint_id).await?))
 }
 
 async fn project_health(
