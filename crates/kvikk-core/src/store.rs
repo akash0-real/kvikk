@@ -309,6 +309,7 @@ impl KvikkStore {
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
+                    i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -344,6 +345,7 @@ impl KvikkStore {
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
+                    i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -365,6 +367,14 @@ impl KvikkStore {
         .fetch_all(&self.reader)
         .await?;
 
+        let poker_rows = sqlx::query(
+            "SELECT issue_id, voter, points, created_at \
+             FROM poker_votes WHERE issue_id = ? ORDER BY created_at ASC",
+        )
+        .bind(&issue.id)
+        .fetch_all(&self.reader)
+        .await?;
+
         let event_rows = sqlx::query(
             "SELECT id, project_id, issue_id, actor, event_type, from_value, to_value, occurred_at \
              FROM issue_events WHERE issue_id = ? ORDER BY occurred_at DESC, id DESC LIMIT 50",
@@ -376,6 +386,15 @@ impl KvikkStore {
         Ok(IssueDetail {
             issue,
             dod_items: dod_rows.into_iter().map(row_to_dod).collect(),
+            poker_votes: poker_rows
+                .into_iter()
+                .map(|r| PokerVote {
+                    issue_id: r.get("issue_id"),
+                    voter: r.get("voter"),
+                    points: r.get("points"),
+                    created_at: r.get("created_at"),
+                })
+                .collect(),
             events: event_rows.into_iter().map(row_to_event).collect(),
         })
     }
@@ -502,7 +521,7 @@ impl KvikkStore {
 
         let existing = sqlx::query(
             "SELECT id, project_id, status, priority, sprint_id, title, description, \
-                    assignee_dev, assignee_reviewer, assignee_qa, updated_at \
+                    assignee_dev, assignee_reviewer, assignee_qa, story_points, updated_at \
              FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
         )
         .bind(key_or_id)
@@ -521,6 +540,7 @@ impl KvikkStore {
         let old_dev: Option<String> = existing.get("assignee_dev");
         let old_reviewer: Option<String> = existing.get("assignee_reviewer");
         let old_qa: Option<String> = existing.get("assignee_qa");
+        let old_points: Option<i64> = existing.get("story_points");
         let old_updated_at: i64 = existing.get("updated_at");
 
         if let Some(expected) = input.expected_updated_at
@@ -566,6 +586,7 @@ impl KvikkStore {
             .map(clean_opt)
             .unwrap_or(old_reviewer);
         let new_qa = input.assignee_qa.map(clean_opt).unwrap_or(old_qa);
+        let new_points = input.story_points.unwrap_or(old_points);
         let actor = input
             .actor
             .unwrap_or_else(|| if is_agent { "agent" } else { "human" }.to_string());
@@ -573,7 +594,7 @@ impl KvikkStore {
         sqlx::query(
             "UPDATE issues \
              SET title = ?, description = ?, status = ?, priority = ?, sprint_id = ?, \
-                 assignee_dev = ?, assignee_reviewer = ?, assignee_qa = ?, updated_at = ? \
+                 assignee_dev = ?, assignee_reviewer = ?, assignee_qa = ?, story_points = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(&new_title)
@@ -584,6 +605,7 @@ impl KvikkStore {
         .bind(&new_dev)
         .bind(&new_reviewer)
         .bind(&new_qa)
+        .bind(new_points)
         .bind(now)
         .bind(&issue_id)
         .execute(&mut *tx)
@@ -1019,6 +1041,7 @@ impl KvikkStore {
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
+                    i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -1076,6 +1099,7 @@ impl KvikkStore {
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
+                    i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -1369,6 +1393,196 @@ impl KvikkStore {
             aging_wip,
         })
     }
+
+    /// Cast or update a Fibonacci Planning Poker vote on an issue.
+    pub async fn cast_poker_vote(
+        &self,
+        key_or_id: &str,
+        voter: &str,
+        points: i64,
+    ) -> Result<IssueDetail> {
+        const ALLOWED: [i64; 6] = [1, 2, 3, 5, 8, 13];
+        if !ALLOWED.contains(&points) {
+            return Err(KvikkError::Validation(
+                "poker points must be one of 1, 2, 3, 5, 8, 13".into(),
+            ));
+        }
+        let voter = voter.trim();
+        if voter.is_empty() {
+            return Err(KvikkError::Validation("voter name is required".into()));
+        }
+
+        let issue_id: String =
+            sqlx::query_scalar("SELECT id FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)")
+                .bind(key_or_id)
+                .bind(key_or_id)
+                .fetch_optional(&self.reader)
+                .await?
+                .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        sqlx::query(
+            "INSERT INTO poker_votes (issue_id, voter, points, created_at) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(issue_id, voter) DO UPDATE SET points = excluded.points, created_at = excluded.created_at",
+        )
+        .bind(&issue_id)
+        .bind(voter)
+        .bind(points)
+        .bind(now_ms())
+        .execute(&self.writer)
+        .await?;
+
+        self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    /// Reveal votes (optionally applying a final story_points value) or reset a poker round.
+    pub async fn set_poker_state(
+        &self,
+        key_or_id: &str,
+        revealed: bool,
+        reset: bool,
+        apply_points: Option<i64>,
+    ) -> Result<IssueDetail> {
+        let mut tx = self.writer.begin().await?;
+        let issue_id: String =
+            sqlx::query_scalar("SELECT id FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)")
+                .bind(key_or_id)
+                .bind(key_or_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        if reset {
+            sqlx::query("DELETE FROM poker_votes WHERE issue_id = ?")
+                .bind(&issue_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE issues SET poker_revealed = 0, updated_at = ? WHERE id = ?")
+                .bind(now_ms())
+                .bind(&issue_id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query(
+                "UPDATE issues SET poker_revealed = ?, story_points = COALESCE(?, story_points), updated_at = ? WHERE id = ?",
+            )
+            .bind(if revealed { 1 } else { 0 })
+            .bind(apply_points)
+            .bind(now_ms())
+            .bind(&issue_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    /// Auto-generates an async daily standup digest from the last `window_hours` of issue_events.
+    pub async fn standup_digest(
+        &self,
+        project_id: &str,
+        window_hours: i64,
+    ) -> Result<StandupDigest> {
+        let hours = window_hours.clamp(1, 168);
+        let now = now_ms();
+        let cutoff = now - hours * 3_600_000;
+
+        let shipped_rows = sqlx::query(
+            "SELECT DISTINCT i.key, i.title, i.status, e.actor, i.leased_by \
+             FROM issue_events e JOIN issues i ON i.id = e.issue_id \
+             WHERE e.project_id = ? AND e.event_type = 'status_changed' \
+               AND e.to_value = 'done' AND e.occurred_at >= ? \
+             ORDER BY e.occurred_at DESC",
+        )
+        .bind(project_id)
+        .bind(cutoff)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let shipped: Vec<StandupItem> = shipped_rows
+            .into_iter()
+            .map(|r| StandupItem {
+                key: r.get("key"),
+                title: r.get("title"),
+                status: IssueStatus::Done,
+                actor: r.get("actor"),
+                leased_by: r.get("leased_by"),
+            })
+            .collect();
+
+        let inflight_rows = sqlx::query(
+            "SELECT key, title, status, assignee_dev, leased_by \
+             FROM issues WHERE project_id = ? AND status IN ('in_progress', 'in_review') \
+             ORDER BY status ASC, rank ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let in_flight: Vec<StandupItem> = inflight_rows
+            .into_iter()
+            .map(|r| {
+                let st: String = r.get("status");
+                StandupItem {
+                    key: r.get("key"),
+                    title: r.get("title"),
+                    status: IssueStatus::parse(&st).unwrap_or(IssueStatus::InProgress),
+                    actor: r.get("assignee_dev"),
+                    leased_by: r.get("leased_by"),
+                }
+            })
+            .collect();
+
+        let triage_waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issues WHERE project_id = ? AND status = 'triage'",
+        )
+        .bind(project_id)
+        .fetch_one(&self.reader)
+        .await?;
+
+        let mut md = format!("## Daily Standup (last {hours}h)\n\n### Shipped\n");
+        if shipped.is_empty() {
+            md.push_str("- None yet\n");
+        } else {
+            for item in &shipped {
+                let by = item.actor.as_deref().unwrap_or("team");
+                md.push_str(&format!("- `{}` {} ({by})\n", item.key, item.title));
+            }
+        }
+
+        md.push_str("\n### In Flight\n");
+        if in_flight.is_empty() {
+            md.push_str("- No active WIP\n");
+        } else {
+            for item in &in_flight {
+                let owner = item
+                    .leased_by
+                    .as_deref()
+                    .or(item.actor.as_deref())
+                    .unwrap_or("unassigned");
+                md.push_str(&format!(
+                    "- `{}` [{}] {} ({owner})\n",
+                    item.key,
+                    item.status.as_str(),
+                    item.title
+                ));
+            }
+        }
+
+        md.push_str(&format!(
+            "\n### Triage Queue\n- {triage_waiting} item(s) waiting\n"
+        ));
+
+        Ok(StandupDigest {
+            generated_at: now,
+            window_hours: hours,
+            shipped,
+            in_flight,
+            triage_waiting,
+            markdown: md,
+        })
+    }
 }
 
 fn clean_opt(val: Option<String>) -> Option<String> {
@@ -1387,9 +1601,15 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
         .map(|r| r.get::<String, _>("name"))
         .collect();
 
-    for col in ["assignee_dev", "assignee_reviewer", "assignee_qa"] {
+    for (col, def) in [
+        ("assignee_dev", "TEXT"),
+        ("assignee_reviewer", "TEXT"),
+        ("assignee_qa", "TEXT"),
+        ("story_points", "INTEGER"),
+        ("poker_revealed", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
         if !cols.iter().any(|c| c == col) {
-            let ddl = format!("ALTER TABLE issues ADD COLUMN {col} TEXT");
+            let ddl = format!("ALTER TABLE issues ADD COLUMN {col} {def}");
             sqlx::query(&ddl).execute(pool).await?;
         }
     }
@@ -1405,7 +1625,14 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
             converted_issue_key TEXT, \
             created_at INTEGER NOT NULL \
         ); \
-        CREATE INDEX IF NOT EXISTS idx_retro_project ON retro_items(project_id, sprint_id);",
+        CREATE INDEX IF NOT EXISTS idx_retro_project ON retro_items(project_id, sprint_id); \
+        CREATE TABLE IF NOT EXISTS poker_votes ( \
+            issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE, \
+            voter TEXT NOT NULL, \
+            points INTEGER NOT NULL, \
+            created_at INTEGER NOT NULL, \
+            PRIMARY KEY (issue_id, voter) \
+        );",
     )
     .execute(pool)
     .await?;
@@ -1431,6 +1658,7 @@ fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
     let status_str: String = r.get("status");
     let priority_str: String = r.get("priority");
     let added_mid: i64 = r.get("added_mid_sprint");
+    let poker_rev: i64 = r.get("poker_revealed");
     Issue {
         id: r.get("id"),
         project_id: r.get("project_id"),
@@ -1446,6 +1674,8 @@ fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
         assignee_dev: r.get("assignee_dev"),
         assignee_reviewer: r.get("assignee_reviewer"),
         assignee_qa: r.get("assignee_qa"),
+        story_points: r.get("story_points"),
+        poker_revealed: poker_rev != 0,
         carried_count: r.get("carried_count"),
         added_mid_sprint: added_mid != 0,
         created_at: r.get("created_at"),
@@ -1568,6 +1798,7 @@ mod tests {
                     assignee_dev: None,
                     assignee_reviewer: None,
                     assignee_qa: None,
+                    story_points: None,
                     expected_updated_at: None,
                     actor: Some("claude-code".into()),
                 },
@@ -1608,5 +1839,20 @@ mod tests {
         assert!(!health.sle_ready);
         assert_eq!(health.aging_wip.len(), 1);
         assert_eq!(health.aging_wip[0].key, "KVK-1");
+
+        // Inline Planning Poker vote, reveal, and apply points.
+        let voted_poker = store.cast_poker_vote("KVK-1", "akash", 5).await.unwrap();
+        assert_eq!(voted_poker.poker_votes.len(), 1);
+        let applied = store
+            .set_poker_state("KVK-1", true, false, Some(5))
+            .await
+            .unwrap();
+        assert!(applied.issue.poker_revealed);
+        assert_eq!(applied.issue.story_points, Some(5));
+
+        // Async Standup digest reports active WIP.
+        let digest = store.standup_digest(&proj.id, 24).await.unwrap();
+        assert_eq!(digest.in_flight.len(), 1);
+        assert!(digest.markdown.contains("KVK-1"));
     }
 }

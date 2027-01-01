@@ -142,6 +142,8 @@ pub struct Issue {
     pub assignee_dev: Option<String>,
     pub assignee_reviewer: Option<String>,
     pub assignee_qa: Option<String>,
+    pub story_points: Option<i64>,
+    pub poker_revealed: bool,
     pub carried_count: i64,
     pub added_mid_sprint: bool,
     pub created_at: i64,
@@ -151,9 +153,18 @@ pub struct Issue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PokerVote {
+    pub issue_id: String,
+    pub voter: String,
+    pub points: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IssueDetail {
     pub issue: Issue,
     pub dod_items: Vec<DodItem>,
+    pub poker_votes: Vec<PokerVote>,
     pub events: Vec<IssueEvent>,
 }
 
@@ -212,6 +223,7 @@ pub struct UpdateIssueInput {
     pub assignee_dev: Option<Option<String>>,
     pub assignee_reviewer: Option<Option<String>>,
     pub assignee_qa: Option<Option<String>>,
+    pub story_points: Option<Option<i64>>,
     pub expected_updated_at: Option<i64>,
     pub actor: Option<String>,
 }
@@ -301,4 +313,23 @@ pub struct FlowHealth {
     pub p95_days: Option<f64>,
     pub carryover_rate: f64,
     pub aging_wip: Vec<AgingWipItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StandupItem {
+    pub key: String,
+    pub title: String,
+    pub status: IssueStatus,
+    pub actor: Option<String>,
+    pub leased_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StandupDigest {
+    pub generated_at: i64,
+    pub window_hours: i64,
+    pub shipped: Vec<StandupItem>,
+    pub in_flight: Vec<StandupItem>,
+    pub triage_waiting: i64,
+    pub markdown: String,
 }

@@ -53,6 +53,8 @@ export interface Issue {
   assignee_dev: string | null;
   assignee_reviewer: string | null;
   assignee_qa: string | null;
+  story_points: number | null;
+  poker_revealed: boolean;
   carried_count: number;
   added_mid_sprint: boolean;
   created_at: number;
@@ -72,10 +74,35 @@ export interface IssueEvent {
   occurred_at: number;
 }
 
+export interface PokerVote {
+  issue_id: string;
+  voter: string;
+  points: number;
+  created_at: number;
+}
+
 export interface IssueDetail {
   issue: Issue;
   dod_items: DodItem[];
+  poker_votes: PokerVote[];
   events: IssueEvent[];
+}
+
+export interface StandupItem {
+  key: string;
+  title: string;
+  status: IssueStatus;
+  actor: string | null;
+  leased_by: string | null;
+}
+
+export interface StandupDigest {
+  generated_at: number;
+  window_hours: number;
+  shipped: StandupItem[];
+  in_flight: StandupItem[];
+  triage_waiting: number;
+  markdown: string;
 }
 
 export type RetroColumn = 'went_well' | 'needs_work' | 'action_item';
@@ -270,4 +297,24 @@ export const api = {
     req<IssueDetail>(`/api/retro/${encodeURIComponent(retroId)}/convert`, {
       method: 'POST',
     }),
+
+  castPokerVote: (keyOrId: string, voter: string, points: number) =>
+    req<IssueDetail>(
+      `/api/issues/${encodeURIComponent(keyOrId)}/poker/vote`,
+      { method: 'POST', body: JSON.stringify({ voter, points }) },
+    ),
+
+  setPokerState: (
+    keyOrId: string,
+    body: { revealed?: boolean; reset?: boolean; apply_points?: number | null },
+  ) =>
+    req<IssueDetail>(
+      `/api/issues/${encodeURIComponent(keyOrId)}/poker/state`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+
+  projectStandup: (projectId: string, hours = 24) =>
+    req<StandupDigest>(
+      `/api/projects/${encodeURIComponent(projectId)}/standup?hours=${hours}`,
+    ),
 };

@@ -64,6 +64,11 @@ enum Commands {
     },
     /// Export the entire workspace losslessly as JSON
     Export,
+    /// Print an auto-generated async daily standup digest in Markdown
+    Standup {
+        #[arg(long, default_value_t = 24)]
+        hours: i64,
+    },
     /// Print version-synced instructions for coding agents
     Skill {
         #[command(subcommand)]
@@ -130,6 +135,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Export => {
             let dump = store.export_workspace().await?;
             println!("{}", serde_json::to_string_pretty(&dump)?);
+        }
+        Commands::Standup { hours } => {
+            let digest = store.standup_digest(&default_project.id, hours).await?;
+            print!("{}", digest.markdown);
         }
         Commands::Skill { .. } => unreachable!(),
     }

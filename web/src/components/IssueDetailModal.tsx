@@ -23,6 +23,13 @@ export function IssueDetailModal({
 }: IssueDetailModalProps) {
   const qc = useQueryClient();
   const [newDod, setNewDod] = useState('');
+  const [voterName, setVoterName] = useState(() => {
+    try {
+      return localStorage.getItem('kvikk-voter') || 'me';
+    } catch {
+      return 'me';
+    }
+  });
   const [draftTitle, setDraftTitle] = useState<string | null>(null);
   const [draftDesc, setDraftDesc] = useState<string | null>(null);
   const [draftDev, setDraftDev] = useState<string | null>(null);
@@ -82,6 +89,26 @@ export function IssueDetailModal({
       invalidateAll();
       onNotify('Agent lease released');
     },
+  });
+
+  const votePokerMut = useMutation({
+    mutationFn: (points: number) =>
+      api.castPokerVote(issueKey!, voterName.trim() || 'me', points),
+    onSuccess: () => {
+      invalidateAll();
+      onNotify('Estimate vote recorded');
+    },
+    onError: (err: Error) => onNotify(err.message),
+  });
+
+  const pokerStateMut = useMutation({
+    mutationFn: (body: {
+      revealed?: boolean;
+      reset?: boolean;
+      apply_points?: number | null;
+    }) => api.setPokerState(issueKey!, body),
+    onSuccess: () => invalidateAll(),
+    onError: (err: Error) => onNotify(err.message),
   });
 
   const handleSaveText = (e: FormEvent) => {
@@ -262,6 +289,104 @@ export function IssueDetailModal({
               </button>
             </div>
           ) : null}
+
+          {/* Inline Planning Poker */}
+          <div className="field">
+            <label>
+              Planning poker{' '}
+              {detail.issue.story_points !== null
+                ? `(${detail.issue.story_points} pts)`
+                : '(unestimated)'}
+            </label>
+            <div className="poker-box">
+              <div className="poker-row">
+                <input
+                  className="poker-voter"
+                  value={voterName}
+                  onChange={(e) => {
+                    setVoterName(e.target.value);
+                    try {
+                      localStorage.setItem('kvikk-voter', e.target.value);
+                    } catch {
+                      // Ignore storage errors
+                    }
+                  }}
+                  placeholder="Your name"
+                  aria-label="Voter name"
+                />
+                <div className="poker-cards" role="group" aria-label="Fibonacci points">
+                  {[1, 2, 3, 5, 8, 13].map((pt) => {
+                    const mine = detail.poker_votes.find(
+                      (v) => v.voter === (voterName.trim() || 'me'),
+                    );
+                    return (
+                      <button
+                        key={pt}
+                        type="button"
+                        className={mine?.points === pt ? 'btn-primary' : 'btn-ghost'}
+                        onClick={() => votePokerMut.mutate(pt)}
+                      >
+                        {pt}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="poker-footer">
+                <span className="issue-key">
+                  {detail.poker_votes.length === 0
+                    ? 'No votes yet'
+                    : detail.issue.poker_revealed
+                      ? detail.poker_votes
+                          .map((v) => `${v.voter}:${v.points}`)
+                          .join(' · ')
+                      : `${detail.poker_votes.length} vote(s) hidden`}
+                </span>
+                <div className="list-row-actions">
+                  {!detail.issue.poker_revealed && detail.poker_votes.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() =>
+                        pokerStateMut.mutate({ revealed: true })
+                      }
+                    >
+                      Reveal
+                    </button>
+                  ) : null}
+                  {detail.issue.poker_revealed && detail.poker_votes.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => {
+                        const sorted = [...detail.poker_votes]
+                          .map((v) => v.points)
+                          .sort((a, b) => a - b);
+                        const median = sorted[Math.floor(sorted.length / 2)];
+                        pokerStateMut.mutate({
+                          revealed: true,
+                          apply_points: median,
+                        });
+                        onNotify(`Applied ${median} pts`);
+                      }}
+                    >
+                      Apply median
+                    </button>
+                  ) : null}
+                  {detail.poker_votes.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn-text"
+                      onClick={() => pokerStateMut.mutate({ reset: true })}
+                    >
+                      Reset
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          </div>
 
           <div className="field">
             <label>

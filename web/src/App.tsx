@@ -57,6 +57,7 @@ export function App() {
   const [createOpen, setCreateOpen] = useState(false);
   const [projectOpen, setProjectOpen] = useState(false);
   const [sprintOpen, setSprintOpen] = useState(false);
+  const [standupOpen, setStandupOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [searchText, setSearchText] = useState('');
@@ -143,6 +144,12 @@ export function App() {
     queryKey: ['search', projectId, searchText],
     queryFn: () => api.listIssues({ project_id: projectId, q: searchText }),
     enabled: Boolean(projectId) && searchOpen,
+  });
+
+  const standupQuery = useQuery({
+    queryKey: ['standup', projectId],
+    queryFn: () => api.projectStandup(projectId, 24),
+    enabled: Boolean(projectId) && standupOpen,
   });
 
   const allIssues = issuesQuery.data ?? [];
@@ -258,6 +265,7 @@ export function App() {
         createOpen ||
         projectOpen ||
         sprintOpen ||
+        standupOpen ||
         searchOpen ||
         activeIssueKey
       ) {
@@ -322,6 +330,7 @@ export function App() {
     quickUpdateMut,
     searchOpen,
     sprintOpen,
+    standupOpen,
     tab,
     triageCursor,
     triageIssues,
@@ -473,6 +482,13 @@ export function App() {
         </div>
 
         <div className="subbar-actions">
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setStandupOpen(true)}
+          >
+            Standup digest
+          </button>
           {tab === 'board' && !activeSprint ? (
             <button
               type="button"
@@ -828,6 +844,42 @@ export function App() {
             />
           </div>
         </form>
+      </ModalDialog>
+
+      {/* Async Standup Digest Modal */}
+      <ModalDialog
+        open={standupOpen}
+        title="Daily standup digest (24h)"
+        onClose={() => setStandupOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setStandupOpen(false)}
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={!standupQuery.data}
+              onClick={async () => {
+                if (!standupQuery.data) return;
+                await navigator.clipboard.writeText(standupQuery.data.markdown);
+                notify('Copied standup Markdown');
+              }}
+            >
+              Copy Markdown
+            </button>
+          </>
+        }
+      >
+        {standupQuery.isLoading || !standupQuery.data ? (
+          <p className="empty-state">Generating digest from issue_events...</p>
+        ) : (
+          <pre className="standup-pre">{standupQuery.data.markdown}</pre>
+        )}
       </ModalDialog>
 
       {/* Search / Command Palette Modal */}

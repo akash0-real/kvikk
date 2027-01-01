@@ -102,6 +102,26 @@ struct RetroListQuery {
     sprint_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct StandupQuery {
+    hours: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PokerVoteBody {
+    voter: String,
+    points: i64,
+}
+
+#[derive(Deserialize)]
+struct PokerStateBody {
+    #[serde(default)]
+    revealed: bool,
+    #[serde(default)]
+    reset: bool,
+    apply_points: Option<i64>,
+}
+
 pub fn router(store: KvikkStore) -> Router {
     let (tx, _) = broadcast::channel(64);
     let state = AppState { store, tx };
@@ -112,6 +132,7 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{project_id}/sprints", get(list_sprints))
         .route("/projects/{project_id}/health", get(project_health))
+        .route("/projects/{project_id}/standup", get(project_standup))
         .route("/sprints", post(create_sprint))
         .route("/sprints/{sprint_id}/start", post(start_sprint))
         .route("/sprints/{sprint_id}/complete", post(complete_sprint))
@@ -121,6 +142,8 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/issues/{key_or_id}/claim", post(claim_issue))
         .route("/issues/{key_or_id}/release", post(release_issue))
         .route("/issues/{key_or_id}/dod", post(add_dod))
+        .route("/issues/{key_or_id}/poker/vote", post(cast_poker_vote))
+        .route("/issues/{key_or_id}/poker/state", post(set_poker_state))
         .route("/dod/{dod_id}", patch(toggle_dod).delete(delete_dod))
         .route("/retro", get(list_retro).post(create_retro))
         .route("/retro/{retro_id}", delete(delete_retro))
@@ -373,6 +396,45 @@ async fn project_health(
     Ok(Json(state.store.project_health(&project_id).await?))
 }
 
+async fn project_standup(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Query(q): Query<StandupQuery>,
+) -> ApiResult<kvikk_core::StandupDigest> {
+    Ok(Json(
+        state
+            .store
+            .standup_digest(&project_id, q.hours.unwrap_or(24))
+            .await?,
+    ))
+}
+
+async fn cast_poker_vote(
+    State(state): State<AppState>,
+    Path(key_or_id): Path<String>,
+    Json(body): Json<PokerVoteBody>,
+) -> ApiResult<kvikk_core::IssueDetail> {
+    let detail = state
+        .store
+        .cast_poker_vote(&key_or_id, &body.voter, body.points)
+        .await?;
+    state.notify("poker_voted");
+    Ok(Json(detail))
+}
+
+async fn set_poker_state(
+    State(state): State<AppState>,
+    Path(key_or_id): Path<String>,
+    Json(body): Json<PokerStateBody>,
+) -> ApiResult<kvikk_core::IssueDetail> {
+    let detail = state
+        .store
+        .set_poker_state(&key_or_id, body.revealed, body.reset, body.apply_points)
+        .await?;
+    state.notify("poker_updated");
+    Ok(Json(detail))
+}
+
 async fn list_retro(
     State(state): State<AppState>,
     Query(q): Query<RetroListQuery>,
@@ -510,6 +572,7 @@ async fn github_webhook(
                     assignee_dev: None,
                     assignee_reviewer: None,
                     assignee_qa: None,
+                    story_points: None,
                     expected_updated_at: None,
                     actor: Some("github-pr".into()),
                 },
