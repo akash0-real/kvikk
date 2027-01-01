@@ -130,6 +130,7 @@ pub struct Issue {
     pub id: String,
     pub project_id: String,
     pub key: String,
+    pub parent_id: Option<String>,
     pub sprint_id: Option<String>,
     pub status: IssueStatus,
     pub priority: IssuePriority,
@@ -137,6 +138,8 @@ pub struct Issue {
     pub rank: Vec<u8>,
     pub title: String,
     pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub leased_by: Option<String>,
     pub lease_expires_at: Option<i64>,
     pub assignee_dev: Option<String>,
@@ -150,6 +153,19 @@ pub struct Issue {
     pub updated_at: i64,
     pub dod_total: i64,
     pub dod_done: i64,
+    #[serde(default)]
+    pub subtask_total: i64,
+    #[serde(default)]
+    pub subtask_done: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueComment {
+    pub id: String,
+    pub issue_id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +180,8 @@ pub struct PokerVote {
 pub struct IssueDetail {
     pub issue: Issue,
     pub dod_items: Vec<DodItem>,
+    pub subtasks: Vec<Issue>,
+    pub comments: Vec<IssueComment>,
     pub poker_votes: Vec<PokerVote>,
     pub events: Vec<IssueEvent>,
 }
@@ -199,12 +217,15 @@ pub struct CreateSprintInput {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateIssueInput {
     pub project_id: String,
+    pub parent_id: Option<String>,
     pub sprint_id: Option<String>,
     pub status: Option<IssueStatus>,
     pub priority: Option<IssuePriority>,
     pub title: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub dod_labels: Vec<String>,
     pub assignee_dev: Option<String>,
@@ -220,6 +241,7 @@ pub struct UpdateIssueInput {
     pub status: Option<IssueStatus>,
     pub priority: Option<IssuePriority>,
     pub sprint_id: Option<Option<String>>,
+    pub tags: Option<Vec<String>>,
     pub assignee_dev: Option<Option<String>>,
     pub assignee_reviewer: Option<Option<String>>,
     pub assignee_qa: Option<Option<String>>,
