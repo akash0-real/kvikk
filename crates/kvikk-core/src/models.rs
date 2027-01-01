@@ -235,3 +235,70 @@ pub struct WorkspaceExport {
     pub dod_items: Vec<DodItem>,
     pub events: Vec<IssueEvent>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetroColumn {
+    WentWell,
+    NeedsWork,
+    ActionItem,
+}
+
+impl RetroColumn {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WentWell => "went_well",
+            Self::NeedsWork => "needs_work",
+            Self::ActionItem => "action_item",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "went_well" => Some(Self::WentWell),
+            "needs_work" => Some(Self::NeedsWork),
+            "action_item" => Some(Self::ActionItem),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetroItem {
+    pub id: String,
+    pub project_id: String,
+    pub sprint_id: Option<String>,
+    pub column_kind: RetroColumn,
+    pub body: String,
+    pub votes: i64,
+    pub converted_issue_key: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateRetroInput {
+    pub project_id: String,
+    pub sprint_id: Option<String>,
+    pub column_kind: RetroColumn,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgingWipItem {
+    pub key: String,
+    pub title: String,
+    pub status: IssueStatus,
+    pub elapsed_days: f64,
+    pub is_aging: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowHealth {
+    pub completed_count: i64,
+    pub sle_ready: bool,
+    pub p50_days: Option<f64>,
+    pub p85_days: Option<f64>,
+    pub p95_days: Option<f64>,
+    pub carryover_rate: f64,
+    pub aging_wip: Vec<AgingWipItem>,
+}

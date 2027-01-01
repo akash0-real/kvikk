@@ -1107,6 +1107,268 @@ impl KvikkStore {
             events: event_rows.into_iter().map(row_to_event).collect(),
         })
     }
+
+    pub async fn list_retro_items(
+        &self,
+        project_id: &str,
+        sprint_id: Option<&str>,
+    ) -> Result<Vec<RetroItem>> {
+        let rows = if let Some(sid) = sprint_id {
+            sqlx::query(
+                "SELECT id, project_id, sprint_id, column_kind, body, votes, converted_issue_key, created_at \
+                 FROM retro_items WHERE project_id = ? AND sprint_id = ? \
+                 ORDER BY votes DESC, created_at ASC",
+            )
+            .bind(project_id)
+            .bind(sid)
+            .fetch_all(&self.reader)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, project_id, sprint_id, column_kind, body, votes, converted_issue_key, created_at \
+                 FROM retro_items WHERE project_id = ? \
+                 ORDER BY votes DESC, created_at ASC",
+            )
+            .bind(project_id)
+            .fetch_all(&self.reader)
+            .await?
+        };
+
+        Ok(rows.into_iter().map(row_to_retro).collect())
+    }
+
+    pub async fn create_retro_item(&self, input: CreateRetroInput) -> Result<RetroItem> {
+        let body = input.body.trim().to_string();
+        if body.is_empty() {
+            return Err(KvikkError::Validation("retro item text is required".into()));
+        }
+
+        let item = RetroItem {
+            id: Uuid::new_v4().to_string(),
+            project_id: input.project_id,
+            sprint_id: input.sprint_id,
+            column_kind: input.column_kind,
+            body,
+            votes: 0,
+            converted_issue_key: None,
+            created_at: now_ms(),
+        };
+
+        sqlx::query(
+            "INSERT INTO retro_items \
+             (id, project_id, sprint_id, column_kind, body, votes, converted_issue_key, created_at) \
+             VALUES (?, ?, ?, ?, ?, 0, NULL, ?)",
+        )
+        .bind(&item.id)
+        .bind(&item.project_id)
+        .bind(&item.sprint_id)
+        .bind(item.column_kind.as_str())
+        .bind(&item.body)
+        .bind(item.created_at)
+        .execute(&self.writer)
+        .await?;
+
+        Ok(item)
+    }
+
+    pub async fn vote_retro_item(&self, retro_id: &str) -> Result<RetroItem> {
+        let affected = sqlx::query("UPDATE retro_items SET votes = votes + 1 WHERE id = ?")
+            .bind(retro_id)
+            .execute(&self.writer)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(KvikkError::NotFound(format!("retro_item {retro_id}")));
+        }
+
+        let row = sqlx::query(
+            "SELECT id, project_id, sprint_id, column_kind, body, votes, converted_issue_key, created_at \
+             FROM retro_items WHERE id = ?",
+        )
+        .bind(retro_id)
+        .fetch_one(&self.reader)
+        .await?;
+
+        Ok(row_to_retro(row))
+    }
+
+    pub async fn delete_retro_item(&self, retro_id: &str) -> Result<()> {
+        let affected = sqlx::query("DELETE FROM retro_items WHERE id = ?")
+            .bind(retro_id)
+            .execute(&self.writer)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(KvikkError::NotFound(format!("retro_item {retro_id}")));
+        }
+        Ok(())
+    }
+
+    /// Converts a retro item into a real backlog ticket in one click and records its key.
+    pub async fn convert_retro_to_issue(&self, retro_id: &str) -> Result<IssueDetail> {
+        let row = sqlx::query(
+            "SELECT id, project_id, body, converted_issue_key FROM retro_items WHERE id = ?",
+        )
+        .bind(retro_id)
+        .fetch_optional(&self.reader)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("retro_item {retro_id}")))?;
+
+        let existing_key: Option<String> = row.get("converted_issue_key");
+        if let Some(key) = existing_key {
+            return self.get_issue_by_key_or_id(&key).await;
+        }
+
+        let project_id: String = row.get("project_id");
+        let body: String = row.get("body");
+
+        let created = self
+            .create_issue(CreateIssueInput {
+                project_id,
+                sprint_id: None,
+                status: Some(IssueStatus::Todo),
+                priority: Some(IssuePriority::Medium),
+                title: body,
+                description: "Created from Sprint Retro action item.".into(),
+                dod_labels: vec![],
+                assignee_dev: None,
+                assignee_reviewer: None,
+                assignee_qa: None,
+                actor: Some("retro".into()),
+            })
+            .await?;
+
+        sqlx::query("UPDATE retro_items SET converted_issue_key = ? WHERE id = ?")
+            .bind(&created.issue.key)
+            .bind(retro_id)
+            .execute(&self.writer)
+            .await?;
+
+        Ok(created)
+    }
+
+    /// Passive flow health: Hyndman-Fan Type-7 50/85/95 cycle-time SLEs via ROW_NUMBER(),
+    /// carryover rate, and currently aging WIP items.
+    pub async fn project_health(&self, project_id: &str) -> Result<FlowHealth> {
+        let pct_rows = sqlx::query(
+            "WITH started AS ( \
+                SELECT issue_id, MIN(occurred_at) AS start_ts \
+                FROM issue_events \
+                WHERE project_id = ? AND event_type = 'status_changed' \
+                  AND to_value IN ('in_progress', 'in_review') \
+                GROUP BY issue_id \
+            ), finished AS ( \
+                SELECT issue_id, MAX(occurred_at) AS done_ts \
+                FROM issue_events \
+                WHERE project_id = ? AND event_type = 'status_changed' AND to_value = 'done' \
+                GROUP BY issue_id \
+            ), ct AS ( \
+                SELECT (f.done_ts - s.start_ts) / 86400000.0 AS days \
+                FROM finished f JOIN started s ON s.issue_id = f.issue_id \
+                WHERE f.done_ts >= s.start_ts \
+            ), ranked AS ( \
+                SELECT days, ROW_NUMBER() OVER (ORDER BY days) - 1 AS rn, COUNT(*) OVER () AS n \
+                FROM ct \
+            ), targets(p) AS (VALUES (0.50), (0.85), (0.95)) \
+            SELECT t.p, MAX(r.n) AS sample_n, \
+                MAX(CASE WHEN r.rn = CAST(t.p * (r.n - 1) AS INT) THEN r.days END) + \
+                (t.p * (MAX(r.n) - 1) - CAST(t.p * (MAX(r.n) - 1) AS INT)) * \
+                (COALESCE( \
+                    MAX(CASE WHEN r.rn = CAST(t.p * (r.n - 1) AS INT) + 1 THEN r.days END), \
+                    MAX(CASE WHEN r.rn = CAST(t.p * (r.n - 1) AS INT) THEN r.days END) \
+                ) - MAX(CASE WHEN r.rn = CAST(t.p * (r.n - 1) AS INT) THEN r.days END)) AS pct_days \
+            FROM targets t CROSS JOIN ranked r \
+            GROUP BY t.p ORDER BY t.p",
+        )
+        .bind(project_id)
+        .bind(project_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut completed_count: i64 = 0;
+        let mut p50_days = None;
+        let mut p85_days = None;
+        let mut p95_days = None;
+
+        for r in pct_rows {
+            let p: f64 = r.get("p");
+            let n: Option<i64> = r.get("sample_n");
+            let val: Option<f64> = r.get("pct_days");
+            if let Some(cnt) = n {
+                completed_count = cnt;
+            }
+            if (p - 0.50).abs() < 0.01 {
+                p50_days = val;
+            } else if (p - 0.85).abs() < 0.01 {
+                p85_days = val;
+            } else if (p - 0.95).abs() < 0.01 {
+                p95_days = val;
+            }
+        }
+
+        let sle_ready = completed_count >= 10;
+
+        let carry_row = sqlx::query(
+            "SELECT COUNT(*) AS total, \
+                    SUM(CASE WHEN carried_count > 0 THEN 1 ELSE 0 END) AS carried \
+             FROM issues WHERE project_id = ? AND status NOT IN ('triage', 'declined')",
+        )
+        .bind(project_id)
+        .fetch_one(&self.reader)
+        .await?;
+
+        let total_issues: i64 = carry_row.get("total");
+        let carried_issues: i64 = carry_row.get::<Option<i64>, _>("carried").unwrap_or(0);
+        let carryover_rate = if total_issues > 0 {
+            (carried_issues as f64) / (total_issues as f64)
+        } else {
+            0.0
+        };
+
+        let now = now_ms();
+        let wip_rows = sqlx::query(
+            "SELECT i.key, i.title, i.status, \
+                    COALESCE( \
+                        (SELECT MIN(e.occurred_at) FROM issue_events e \
+                         WHERE e.issue_id = i.id AND e.event_type = 'status_changed' \
+                           AND e.to_value IN ('in_progress', 'in_review')), \
+                        i.created_at \
+                    ) AS started_at \
+             FROM issues i \
+             WHERE i.project_id = ? AND i.status IN ('in_progress', 'in_review') \
+             ORDER BY started_at ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let aging_wip = wip_rows
+            .into_iter()
+            .map(|r| {
+                let started_at: i64 = r.get("started_at");
+                let elapsed_days = ((now - started_at).max(0) as f64) / 86_400_000.0;
+                let status_str: String = r.get("status");
+                let is_aging = sle_ready && p85_days.is_some_and(|p85| elapsed_days > p85);
+                AgingWipItem {
+                    key: r.get("key"),
+                    title: r.get("title"),
+                    status: IssueStatus::parse(&status_str).unwrap_or(IssueStatus::InProgress),
+                    elapsed_days,
+                    is_aging,
+                }
+            })
+            .collect();
+
+        Ok(FlowHealth {
+            completed_count,
+            sle_ready,
+            p50_days,
+            p85_days,
+            p95_days,
+            carryover_rate,
+            aging_wip,
+        })
+    }
 }
 
 fn clean_opt(val: Option<String>) -> Option<String> {
@@ -1131,6 +1393,22 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
             sqlx::query(&ddl).execute(pool).await?;
         }
     }
+
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS retro_items ( \
+            id TEXT PRIMARY KEY NOT NULL, \
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, \
+            sprint_id TEXT REFERENCES sprints(id) ON DELETE SET NULL, \
+            column_kind TEXT NOT NULL CHECK (column_kind IN ('went_well', 'needs_work', 'action_item')), \
+            body TEXT NOT NULL, \
+            votes INTEGER NOT NULL DEFAULT 0, \
+            converted_issue_key TEXT, \
+            created_at INTEGER NOT NULL \
+        ); \
+        CREATE INDEX IF NOT EXISTS idx_retro_project ON retro_items(project_id, sprint_id);",
+    )
+    .execute(pool)
+    .await?;
 
     Ok(())
 }
@@ -1186,6 +1464,20 @@ fn row_to_dod(r: sqlx::sqlite::SqliteRow) -> DodItem {
         checked: checked != 0,
         proof: r.get("proof"),
         position: r.get("position"),
+        created_at: r.get("created_at"),
+    }
+}
+
+fn row_to_retro(r: sqlx::sqlite::SqliteRow) -> RetroItem {
+    let col_str: String = r.get("column_kind");
+    RetroItem {
+        id: r.get("id"),
+        project_id: r.get("project_id"),
+        sprint_id: r.get("sprint_id"),
+        column_kind: RetroColumn::parse(&col_str).unwrap_or(RetroColumn::ActionItem),
+        body: r.get("body"),
+        votes: r.get("votes"),
+        converted_issue_key: r.get("converted_issue_key"),
         created_at: r.get("created_at"),
     }
 }
@@ -1294,5 +1586,27 @@ mod tests {
         let found = store.search_issues(&proj.id, "WAL").await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].key, "KVK-1");
+
+        // Retro item upvote + 1-click conversion into a ticket.
+        let retro = store
+            .create_retro_item(CreateRetroInput {
+                project_id: proj.id.clone(),
+                sprint_id: None,
+                column_kind: RetroColumn::ActionItem,
+                body: "Automate pre-release smoke check".into(),
+            })
+            .await
+            .unwrap();
+        let voted = store.vote_retro_item(&retro.id).await.unwrap();
+        assert_eq!(voted.votes, 1);
+
+        let converted = store.convert_retro_to_issue(&retro.id).await.unwrap();
+        assert_eq!(converted.issue.key, "KVK-2");
+
+        // Flow health query runs cleanly and reports WIP.
+        let health = store.project_health(&proj.id).await.unwrap();
+        assert!(!health.sle_ready);
+        assert_eq!(health.aging_wip.len(), 1);
+        assert_eq!(health.aging_wip[0].key, "KVK-1");
     }
 }
