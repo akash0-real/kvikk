@@ -1,0 +1,198 @@
+export type IssueStatus =
+  | 'triage'
+  | 'todo'
+  | 'in_progress'
+  | 'in_review'
+  | 'done'
+  | 'declined';
+
+export type IssuePriority = 'low' | 'medium' | 'high' | 'urgent';
+
+export type SprintStatus = 'planned' | 'active' | 'completed';
+
+export interface Project {
+  id: string;
+  key: string;
+  name: string;
+  next_seq: number;
+  created_at: number;
+}
+
+export interface Sprint {
+  id: string;
+  project_id: string;
+  name: string;
+  goal: string;
+  status: SprintStatus;
+  start_date: string | null;
+  end_date: string | null;
+  created_at: number;
+}
+
+export interface DodItem {
+  id: string;
+  issue_id: string;
+  label: string;
+  checked: boolean;
+  proof: string | null;
+  position: number;
+  created_at: number;
+}
+
+export interface Issue {
+  id: string;
+  project_id: string;
+  key: string;
+  sprint_id: string | null;
+  status: IssueStatus;
+  priority: IssuePriority;
+  title: string;
+  description: string;
+  leased_by: string | null;
+  lease_expires_at: number | null;
+  carried_count: number;
+  added_mid_sprint: boolean;
+  created_at: number;
+  updated_at: number;
+  dod_total: number;
+  dod_done: number;
+}
+
+export interface IssueEvent {
+  id: number;
+  project_id: string;
+  issue_id: string;
+  actor: string;
+  event_type: string;
+  from_value: string | null;
+  to_value: string | null;
+  occurred_at: number;
+}
+
+export interface IssueDetail {
+  issue: Issue;
+  dod_items: DodItem[];
+  events: IssueEvent[];
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(body.error ?? res.statusText);
+  }
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  listProjects: () => req<Project[]>('/api/projects'),
+  createProject: (key: string, name: string) =>
+    req<Project>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({ key, name }),
+    }),
+
+  listSprints: (projectId: string) =>
+    req<Sprint[]>(`/api/projects/${encodeURIComponent(projectId)}/sprints`),
+  createSprint: (project_id: string, name: string, goal: string) =>
+    req<Sprint>('/api/sprints', {
+      method: 'POST',
+      body: JSON.stringify({ project_id, name, goal }),
+    }),
+  startSprint: (sprintId: string) =>
+    req<Sprint>(`/api/sprints/${encodeURIComponent(sprintId)}/start`, {
+      method: 'POST',
+    }),
+  completeSprint: (sprintId: string) =>
+    req<{ rolled_over: number }>(
+      `/api/sprints/${encodeURIComponent(sprintId)}/complete`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
+  listIssues: (params: {
+    project_id: string;
+    status?: IssueStatus;
+    sprint_id?: string;
+    backlog?: boolean;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams({ project_id: params.project_id });
+    if (params.status) qs.set('status', params.status);
+    if (params.sprint_id) qs.set('sprint_id', params.sprint_id);
+    if (params.backlog) qs.set('backlog', 'true');
+    if (params.q) qs.set('q', params.q);
+    return req<Issue[]>(`/api/issues?${qs.toString()}`);
+  },
+
+  getIssue: (keyOrId: string) =>
+    req<IssueDetail>(`/api/issues/${encodeURIComponent(keyOrId)}`),
+
+  createIssue: (body: {
+    project_id: string;
+    sprint_id?: string | null;
+    status?: IssueStatus;
+    priority?: IssuePriority;
+    title: string;
+    description?: string;
+    dod_labels?: string[];
+  }) =>
+    req<IssueDetail>('/api/issues', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateIssue: (
+    keyOrId: string,
+    body: {
+      title?: string;
+      description?: string;
+      status?: IssueStatus;
+      priority?: IssuePriority;
+      sprint_id?: string | null;
+      expected_updated_at?: number;
+    },
+  ) =>
+    req<IssueDetail>(`/api/issues/${encodeURIComponent(keyOrId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  moveIssue: (
+    keyOrId: string,
+    body: {
+      status: IssueStatus;
+      sprint_id?: string | null;
+      before_issue_id?: string | null;
+      after_issue_id?: string | null;
+      expected_updated_at?: number;
+    },
+  ) =>
+    req<IssueDetail>(`/api/issues/${encodeURIComponent(keyOrId)}/move`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  releaseLease: (keyOrId: string) =>
+    req<IssueDetail>(`/api/issues/${encodeURIComponent(keyOrId)}/release`, {
+      method: 'POST',
+    }),
+
+  addDod: (keyOrId: string, label: string) =>
+    req<DodItem>(`/api/issues/${encodeURIComponent(keyOrId)}/dod`, {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    }),
+
+  toggleDod: (dodId: string, checked: boolean) =>
+    req<DodItem>(`/api/dod/${encodeURIComponent(dodId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ checked }),
+    }),
+
+  deleteDod: (dodId: string) =>
+    req<void>(`/api/dod/${encodeURIComponent(dodId)}`, { method: 'DELETE' }),
+};

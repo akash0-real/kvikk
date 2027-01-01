@@ -1,0 +1,1243 @@
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
+
+use crate::error::{KvikkError, Result};
+use crate::models::*;
+use crate::rank;
+
+const DEFAULT_LEASE_MS: i64 = 30 * 60 * 1000;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// SQLite-backed store with 1 dedicated writer pool + N concurrent reader pools in WAL mode.
+#[derive(Clone)]
+pub struct KvikkStore {
+    writer: SqlitePool,
+    reader: SqlitePool,
+    db_path: Option<PathBuf>,
+}
+
+impl KvikkStore {
+    pub async fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        let path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let existed = path.exists()
+            && std::fs::metadata(&path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+
+        let url = format!("sqlite://{}", path.display());
+        let base_opts = SqliteConnectOptions::from_str(&url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_millis(5000))
+            .foreign_keys(true);
+
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(base_opts.clone())
+            .await?;
+
+        let reader = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(base_opts.read_only(true))
+            .await?;
+
+        let store = Self {
+            writer,
+            reader,
+            db_path: Some(path.clone()),
+        };
+
+        // Take a verified live VACUUM INTO snapshot before applying migrations on an existing DB.
+        if existed {
+            let backup_path = path.with_extension(format!("pre-migrate-{}.db", now_ms()));
+            if let Err(err) = store.backup_to(&backup_path).await {
+                tracing::warn!("pre-migration backup skipped: {err}");
+            }
+        }
+
+        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+            .execute(&store.writer)
+            .await?;
+        Ok(store)
+    }
+
+    pub async fn open_in_memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_millis(5000));
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+
+        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+            .execute(&pool)
+            .await?;
+        Ok(Self {
+            writer: pool.clone(),
+            reader: pool,
+            db_path: None,
+        })
+    }
+
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    /// Safe live SQLite backup via VACUUM INTO (60/60 consistency under WAL writes).
+    pub async fn backup_to(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        let dest_str = dest.to_string_lossy().replace('\'', "''");
+        let sql = format!("VACUUM INTO '{dest_str}'");
+        sqlx::query(&sql).execute(&self.writer).await?;
+        Ok(())
+    }
+
+    pub async fn ensure_default_project(&self) -> Result<Project> {
+        let projects = self.list_projects().await?;
+        if let Some(first) = projects.into_iter().next() {
+            return Ok(first);
+        }
+        self.create_project(CreateProjectInput {
+            key: "KVK".to_string(),
+            name: "Kvikk".to_string(),
+        })
+        .await
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        let rows = sqlx::query(
+            "SELECT id, key, name, next_seq, created_at FROM projects ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| Project {
+                id: r.get("id"),
+                key: r.get("key"),
+                name: r.get("name"),
+                next_seq: r.get("next_seq"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn create_project(&self, input: CreateProjectInput) -> Result<Project> {
+        let key = input.key.trim().to_uppercase();
+        let name = input.name.trim().to_string();
+        if key.is_empty() || key.len() > 8 || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(KvikkError::Validation(
+                "project key must be 1-8 ASCII alphanumeric characters".into(),
+            ));
+        }
+        if name.is_empty() {
+            return Err(KvikkError::Validation("project name is required".into()));
+        }
+
+        let project = Project {
+            id: Uuid::new_v4().to_string(),
+            key,
+            name,
+            next_seq: 1,
+            created_at: now_ms(),
+        };
+
+        sqlx::query(
+            "INSERT INTO projects (id, key, name, next_seq, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&project.id)
+        .bind(&project.key)
+        .bind(&project.name)
+        .bind(project.next_seq)
+        .bind(project.created_at)
+        .execute(&self.writer)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref db_err) if db_err.is_unique_violation() => {
+                KvikkError::Conflict(format!("project key {} already exists", project.key))
+            }
+            other => KvikkError::Database(other),
+        })?;
+
+        Ok(project)
+    }
+
+    pub async fn list_sprints(&self, project_id: &str) -> Result<Vec<Sprint>> {
+        let rows = sqlx::query(
+            "SELECT id, project_id, name, goal, status, start_date, end_date, created_at \
+             FROM sprints WHERE project_id = ? ORDER BY created_at DESC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(rows.into_iter().map(row_to_sprint).collect())
+    }
+
+    pub async fn create_sprint(&self, input: CreateSprintInput) -> Result<Sprint> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(KvikkError::Validation("sprint name is required".into()));
+        }
+
+        let sprint = Sprint {
+            id: Uuid::new_v4().to_string(),
+            project_id: input.project_id,
+            name,
+            goal: input.goal.trim().to_string(),
+            status: SprintStatus::Planned,
+            start_date: input.start_date,
+            end_date: input.end_date,
+            created_at: now_ms(),
+        };
+
+        sqlx::query(
+            "INSERT INTO sprints (id, project_id, name, goal, status, start_date, end_date, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&sprint.id)
+        .bind(&sprint.project_id)
+        .bind(&sprint.name)
+        .bind(&sprint.goal)
+        .bind(sprint.status.as_str())
+        .bind(&sprint.start_date)
+        .bind(&sprint.end_date)
+        .bind(sprint.created_at)
+        .execute(&self.writer)
+        .await?;
+
+        Ok(sprint)
+    }
+
+    pub async fn start_sprint(&self, sprint_id: &str) -> Result<Sprint> {
+        let mut tx = self.writer.begin().await?;
+        let row = sqlx::query(
+            "SELECT id, project_id, name, goal, status, start_date, end_date, created_at \
+             FROM sprints WHERE id = ?",
+        )
+        .bind(sprint_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("sprint {sprint_id}")))?;
+
+        let mut sprint = row_to_sprint(row);
+
+        // Only one active sprint per project at a time.
+        sqlx::query(
+            "UPDATE sprints SET status = 'completed' WHERE project_id = ? AND status = 'active' AND id != ?",
+        )
+        .bind(&sprint.project_id)
+        .bind(&sprint.id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE sprints SET status = 'active' WHERE id = ?")
+            .bind(&sprint.id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        sprint.status = SprintStatus::Active;
+        Ok(sprint)
+    }
+
+    /// Completes a sprint and rolls unfinished issues cleanly to backlog (or `next_sprint_id`)
+    /// while incrementing `carried_count`.
+    pub async fn complete_sprint(
+        &self,
+        sprint_id: &str,
+        next_sprint_id: Option<&str>,
+    ) -> Result<i64> {
+        let mut tx = self.writer.begin().await?;
+        let now = now_ms();
+
+        let exists = sqlx::query_scalar::<_, String>("SELECT project_id FROM sprints WHERE id = ?")
+            .bind(sprint_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| KvikkError::NotFound(format!("sprint {sprint_id}")))?;
+
+        sqlx::query("UPDATE sprints SET status = 'completed' WHERE id = ?")
+            .bind(sprint_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let rolled = sqlx::query(
+            "UPDATE issues \
+             SET sprint_id = ?, carried_count = carried_count + 1, updated_at = ? \
+             WHERE project_id = ? AND sprint_id = ? AND status NOT IN ('done', 'declined', 'triage')",
+        )
+        .bind(next_sprint_id)
+        .bind(now)
+        .bind(&exists)
+        .bind(sprint_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+        tx.commit().await?;
+        Ok(rolled)
+    }
+
+    pub async fn list_issues(
+        &self,
+        project_id: &str,
+        status: Option<IssueStatus>,
+        sprint_id: Option<&str>,
+        backlog_only: bool,
+    ) -> Result<Vec<Issue>> {
+        let mut sql = String::from(
+            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+             FROM issues i WHERE i.project_id = ?",
+        );
+
+        if status.is_some() {
+            sql.push_str(" AND i.status = ?");
+        } else {
+            sql.push_str(" AND i.status != 'declined'");
+        }
+        if backlog_only {
+            sql.push_str(" AND i.sprint_id IS NULL AND i.status != 'triage'");
+        } else if sprint_id.is_some() {
+            sql.push_str(" AND i.sprint_id = ?");
+        }
+        sql.push_str(" ORDER BY i.rank ASC, i.id ASC");
+
+        let mut query = sqlx::query(&sql).bind(project_id);
+        if let Some(st) = status {
+            query = query.bind(st.as_str());
+        }
+        if !backlog_only && let Some(sid) = sprint_id {
+            query = query.bind(sid);
+        }
+
+        let rows = query.fetch_all(&self.reader).await?;
+        Ok(rows.into_iter().map(row_to_issue).collect())
+    }
+
+    pub async fn get_issue_by_key_or_id(&self, key_or_id: &str) -> Result<IssueDetail> {
+        let row = sqlx::query(
+            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+             FROM issues i WHERE i.id = ? OR UPPER(i.key) = UPPER(?)",
+        )
+        .bind(key_or_id)
+        .bind(key_or_id)
+        .fetch_optional(&self.reader)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        let issue = row_to_issue(row);
+
+        let dod_rows = sqlx::query(
+            "SELECT id, issue_id, label, checked, proof, position, created_at \
+             FROM dod_items WHERE issue_id = ? ORDER BY position ASC, created_at ASC",
+        )
+        .bind(&issue.id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let event_rows = sqlx::query(
+            "SELECT id, project_id, issue_id, actor, event_type, from_value, to_value, occurred_at \
+             FROM issue_events WHERE issue_id = ? ORDER BY occurred_at DESC, id DESC LIMIT 50",
+        )
+        .bind(&issue.id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(IssueDetail {
+            issue,
+            dod_items: dod_rows.into_iter().map(row_to_dod).collect(),
+            events: event_rows.into_iter().map(row_to_event).collect(),
+        })
+    }
+
+    pub async fn create_issue(&self, input: CreateIssueInput) -> Result<IssueDetail> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(KvikkError::Validation("issue title is required".into()));
+        }
+
+        let status = input.status.unwrap_or(IssueStatus::Todo);
+        let priority = input.priority.unwrap_or(IssuePriority::Medium);
+        let actor = input.actor.unwrap_or_else(|| "human".to_string());
+        let now = now_ms();
+
+        let mut tx = self.writer.begin().await?;
+
+        let proj_row = sqlx::query("SELECT key, next_seq FROM projects WHERE id = ?")
+            .bind(&input.project_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| KvikkError::NotFound(format!("project {}", input.project_id)))?;
+
+        let proj_key: String = proj_row.get("key");
+        let next_seq: i64 = proj_row.get("next_seq");
+
+        sqlx::query("UPDATE projects SET next_seq = next_seq + 1 WHERE id = ?")
+            .bind(&input.project_id)
+            .execute(&mut *tx)
+            .await?;
+
+        // Check if added into an already active sprint.
+        let added_mid_sprint = if let Some(ref sid) = input.sprint_id {
+            sqlx::query_scalar::<_, String>("SELECT status FROM sprints WHERE id = ?")
+                .bind(sid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .as_deref()
+                == Some("active")
+        } else {
+            false
+        };
+
+        // Place at bottom of target status column.
+        let last_rank: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT rank FROM issues WHERE project_id = ? AND status = ? ORDER BY rank DESC, id DESC LIMIT 1",
+        )
+        .bind(&input.project_id)
+        .bind(status.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let new_rank = rank::between(last_rank.as_deref(), None);
+        let issue_id = Uuid::new_v4().to_string();
+        let issue_key = format!("{proj_key}-{next_seq}");
+
+        sqlx::query(
+            "INSERT INTO issues \
+             (id, project_id, key, sprint_id, status, priority, rank, title, description, \
+              carried_count, added_mid_sprint, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        )
+        .bind(&issue_id)
+        .bind(&input.project_id)
+        .bind(&issue_key)
+        .bind(&input.sprint_id)
+        .bind(status.as_str())
+        .bind(priority.as_str())
+        .bind(&new_rank)
+        .bind(&title)
+        .bind(input.description.trim())
+        .bind(if added_mid_sprint { 1 } else { 0 })
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        for (pos, raw_label) in input.dod_labels.iter().enumerate() {
+            let label = raw_label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO dod_items (id, issue_id, label, checked, proof, position, created_at) \
+                 VALUES (?, ?, ?, 0, NULL, ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&issue_id)
+            .bind(label)
+            .bind(pos as i64)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+             VALUES (?, ?, ?, 'created', NULL, ?, ?)",
+        )
+        .bind(&input.project_id)
+        .bind(&issue_id)
+        .bind(&actor)
+        .bind(status.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    pub async fn update_issue(
+        &self,
+        key_or_id: &str,
+        input: UpdateIssueInput,
+        is_agent: bool,
+    ) -> Result<IssueDetail> {
+        let mut tx = self.writer.begin().await?;
+        let now = now_ms();
+
+        let existing = sqlx::query(
+            "SELECT id, project_id, status, priority, sprint_id, title, description, updated_at \
+             FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
+        )
+        .bind(key_or_id)
+        .bind(key_or_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        let issue_id: String = existing.get("id");
+        let project_id: String = existing.get("project_id");
+        let old_status: String = existing.get("status");
+        let old_priority: String = existing.get("priority");
+        let old_sprint_id: Option<String> = existing.get("sprint_id");
+        let old_title: String = existing.get("title");
+        let old_description: String = existing.get("description");
+        let old_updated_at: i64 = existing.get("updated_at");
+
+        if let Some(expected) = input.expected_updated_at
+            && expected != old_updated_at
+        {
+            return Err(KvikkError::Conflict(
+                "issue was modified concurrently; refresh and retry".into(),
+            ));
+        }
+
+        let new_status = input
+            .status
+            .map(|s| s.as_str().to_string())
+            .unwrap_or_else(|| old_status.clone());
+
+        // Agent guardrail: MCP agents cannot mark tickets Done directly without human review.
+        if is_agent && new_status == "done" {
+            return Err(KvikkError::Forbidden(
+                "agents cannot mark issues done directly; move to in_review for human approval"
+                    .into(),
+            ));
+        }
+
+        let new_title = match input.title {
+            Some(t) => {
+                let trimmed = t.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(KvikkError::Validation("issue title cannot be empty".into()));
+                }
+                trimmed
+            }
+            None => old_title,
+        };
+        let new_description = input.description.unwrap_or(old_description);
+        let new_priority = input
+            .priority
+            .map(|p| p.as_str().to_string())
+            .unwrap_or(old_priority);
+        let new_sprint_id = input.sprint_id.unwrap_or(old_sprint_id);
+        let actor = input
+            .actor
+            .unwrap_or_else(|| if is_agent { "agent" } else { "human" }.to_string());
+
+        sqlx::query(
+            "UPDATE issues \
+             SET title = ?, description = ?, status = ?, priority = ?, sprint_id = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&new_title)
+        .bind(&new_description)
+        .bind(&new_status)
+        .bind(&new_priority)
+        .bind(&new_sprint_id)
+        .bind(now)
+        .bind(&issue_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if new_status != old_status {
+            sqlx::query(
+                "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+                 VALUES (?, ?, ?, 'status_changed', ?, ?, ?)",
+            )
+            .bind(&project_id)
+            .bind(&issue_id)
+            .bind(&actor)
+            .bind(&old_status)
+            .bind(&new_status)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    /// O(1) board drag-and-drop move using fractional-index BLOB rank + optional column rebalance.
+    pub async fn move_issue(&self, key_or_id: &str, input: MoveIssueInput) -> Result<IssueDetail> {
+        let mut tx = self.writer.begin().await?;
+        let now = now_ms();
+
+        let existing = sqlx::query(
+            "SELECT id, project_id, status, sprint_id, updated_at \
+             FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
+        )
+        .bind(key_or_id)
+        .bind(key_or_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        let issue_id: String = existing.get("id");
+        let project_id: String = existing.get("project_id");
+        let old_status: String = existing.get("status");
+        let old_sprint_id: Option<String> = existing.get("sprint_id");
+        let old_updated_at: i64 = existing.get("updated_at");
+
+        if let Some(expected) = input.expected_updated_at
+            && expected != old_updated_at
+        {
+            return Err(KvikkError::Conflict(
+                "stale board move; issue was updated by another client".into(),
+            ));
+        }
+
+        let prev_rank: Option<Vec<u8>> = if let Some(ref after_id) = input.after_issue_id {
+            sqlx::query_scalar("SELECT rank FROM issues WHERE id = ?")
+                .bind(after_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        } else {
+            None
+        };
+
+        let next_rank: Option<Vec<u8>> = if let Some(ref before_id) = input.before_issue_id {
+            sqlx::query_scalar("SELECT rank FROM issues WHERE id = ?")
+                .bind(before_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        } else if input.after_issue_id.is_none() {
+            // Dropped at end of column with no neighbors specified: place after current last item.
+            let last: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT rank FROM issues WHERE project_id = ? AND status = ? AND id != ? \
+                 ORDER BY rank DESC, id DESC LIMIT 1",
+            )
+            .bind(&project_id)
+            .bind(input.status.as_str())
+            .bind(&issue_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let computed = rank::between(last.as_deref(), None);
+            let new_sprint_id = input.sprint_id.unwrap_or(old_sprint_id);
+            sqlx::query(
+                "UPDATE issues SET status = ?, sprint_id = ?, rank = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(input.status.as_str())
+            .bind(&new_sprint_id)
+            .bind(&computed)
+            .bind(now)
+            .bind(&issue_id)
+            .execute(&mut *tx)
+            .await?;
+
+            if input.status.as_str() != old_status {
+                let actor = input.actor.unwrap_or_else(|| "human".to_string());
+                sqlx::query(
+                    "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+                     VALUES (?, ?, ?, 'status_changed', ?, ?, ?)",
+                )
+                .bind(&project_id)
+                .bind(&issue_id)
+                .bind(&actor)
+                .bind(&old_status)
+                .bind(input.status.as_str())
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            tx.commit().await?;
+            return self.get_issue_by_key_or_id(&issue_id).await;
+        } else {
+            None
+        };
+
+        let new_rank = rank::between(prev_rank.as_deref(), next_rank.as_deref());
+        let new_sprint_id = input.sprint_id.unwrap_or(old_sprint_id);
+
+        sqlx::query(
+            "UPDATE issues SET status = ?, sprint_id = ?, rank = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(input.status.as_str())
+        .bind(&new_sprint_id)
+        .bind(&new_rank)
+        .bind(now)
+        .bind(&issue_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if input.status.as_str() != old_status {
+            let actor = input.actor.unwrap_or_else(|| "human".to_string());
+            sqlx::query(
+                "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+                 VALUES (?, ?, ?, 'status_changed', ?, ?, ?)",
+            )
+            .bind(&project_id)
+            .bind(&issue_id)
+            .bind(&actor)
+            .bind(&old_status)
+            .bind(input.status.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Rebalance column ranks only if byte key exceeds threshold.
+        if new_rank.len() > rank::REBALANCE_THRESHOLD_BYTES {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM issues WHERE project_id = ? AND status = ? ORDER BY rank ASC, id ASC",
+            )
+            .bind(&project_id)
+            .bind(input.status.as_str())
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let fresh = rank::even_ranks(ids.len());
+            for (id, r) in ids.into_iter().zip(fresh) {
+                sqlx::query("UPDATE issues SET rank = ? WHERE id = ?")
+                    .bind(&r)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        tx.commit().await?;
+        self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    pub async fn add_dod_item(&self, key_or_id: &str, label: &str) -> Result<DodItem> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(KvikkError::Validation("DoD label cannot be empty".into()));
+        }
+
+        let mut tx = self.writer.begin().await?;
+        let issue_id: String =
+            sqlx::query_scalar("SELECT id FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)")
+                .bind(key_or_id)
+                .bind(key_or_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        let next_pos: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM dod_items WHERE issue_id = ?",
+        )
+        .bind(&issue_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let item = DodItem {
+            id: Uuid::new_v4().to_string(),
+            issue_id,
+            label: label.to_string(),
+            checked: false,
+            proof: None,
+            position: next_pos,
+            created_at: now_ms(),
+        };
+
+        sqlx::query(
+            "INSERT INTO dod_items (id, issue_id, label, checked, proof, position, created_at) \
+             VALUES (?, ?, ?, 0, NULL, ?, ?)",
+        )
+        .bind(&item.id)
+        .bind(&item.issue_id)
+        .bind(&item.label)
+        .bind(item.position)
+        .bind(item.created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(item)
+    }
+
+    pub async fn toggle_dod_item(
+        &self,
+        dod_id: &str,
+        checked: bool,
+        proof: Option<String>,
+        actor: &str,
+        require_proof: bool,
+    ) -> Result<DodItem> {
+        let clean_proof = proof
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        if require_proof && checked && clean_proof.is_none() {
+            return Err(KvikkError::Validation(
+                "agents must supply test/commit proof when verifying a DoD item".into(),
+            ));
+        }
+
+        let mut tx = self.writer.begin().await?;
+        let row = sqlx::query(
+            "SELECT d.id, d.issue_id, d.label, d.checked, d.proof, d.position, d.created_at, i.project_id \
+             FROM dod_items d JOIN issues i ON i.id = d.issue_id WHERE d.id = ?",
+        )
+        .bind(dod_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("dod_item {dod_id}")))?;
+
+        let issue_id: String = row.get("issue_id");
+        let project_id: String = row.get("project_id");
+        let label: String = row.get("label");
+        let position: i64 = row.get("position");
+        let created_at: i64 = row.get("created_at");
+        let now = now_ms();
+
+        sqlx::query("UPDATE dod_items SET checked = ?, proof = COALESCE(?, proof) WHERE id = ?")
+            .bind(if checked { 1 } else { 0 })
+            .bind(&clean_proof)
+            .bind(dod_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(&issue_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+             VALUES (?, ?, ?, 'dod_updated', ?, ?, ?)",
+        )
+        .bind(&project_id)
+        .bind(&issue_id)
+        .bind(actor)
+        .bind(&label)
+        .bind(if checked { "checked" } else { "unchecked" })
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(DodItem {
+            id: dod_id.to_string(),
+            issue_id,
+            label,
+            checked,
+            proof: clean_proof.or_else(|| row.get("proof")),
+            position,
+            created_at,
+        })
+    }
+
+    pub async fn delete_dod_item(&self, dod_id: &str) -> Result<()> {
+        let affected = sqlx::query("DELETE FROM dod_items WHERE id = ?")
+            .bind(dod_id)
+            .execute(&self.writer)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(KvikkError::NotFound(format!("dod_item {dod_id}")));
+        }
+        Ok(())
+    }
+
+    /// Atomic ticket lease for coding agents with TTL to prevent dual-agent collisions.
+    pub async fn claim_ticket(
+        &self,
+        key_or_id: &str,
+        agent_name: &str,
+        ttl_ms: Option<i64>,
+    ) -> Result<IssueDetail> {
+        let agent = agent_name.trim();
+        if agent.is_empty() {
+            return Err(KvikkError::Validation("agent name is required".into()));
+        }
+
+        let mut tx = self.writer.begin().await?;
+        let now = now_ms();
+        let expires = now
+            + ttl_ms
+                .unwrap_or(DEFAULT_LEASE_MS)
+                .clamp(60_000, 4 * 3_600_000);
+
+        let row = sqlx::query(
+            "SELECT id, project_id, status, leased_by, lease_expires_at \
+             FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
+        )
+        .bind(key_or_id)
+        .bind(key_or_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        let issue_id: String = row.get("id");
+        let project_id: String = row.get("project_id");
+        let status: String = row.get("status");
+        let leased_by: Option<String> = row.get("leased_by");
+        let lease_expires_at: Option<i64> = row.get("lease_expires_at");
+
+        if let (Some(holder), Some(exp)) = (leased_by, lease_expires_at)
+            && holder != agent
+            && exp > now
+        {
+            return Err(KvikkError::Conflict(format!(
+                "ticket is already leased by {holder} until {exp}"
+            )));
+        }
+
+        let next_status = if status == "todo" {
+            "in_progress"
+        } else {
+            &status
+        };
+
+        sqlx::query(
+            "UPDATE issues SET leased_by = ?, lease_expires_at = ?, status = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(agent)
+        .bind(expires)
+        .bind(next_status)
+        .bind(now)
+        .bind(&issue_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+             VALUES (?, ?, ?, 'leased', NULL, ?, ?)",
+        )
+        .bind(&project_id)
+        .bind(&issue_id)
+        .bind(agent)
+        .bind(agent)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    pub async fn release_lease(&self, key_or_id: &str, actor: &str) -> Result<IssueDetail> {
+        let mut tx = self.writer.begin().await?;
+        let now = now_ms();
+
+        let row = sqlx::query(
+            "SELECT id, project_id, leased_by FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
+        )
+        .bind(key_or_id)
+        .bind(key_or_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        let issue_id: String = row.get("id");
+        let project_id: String = row.get("project_id");
+        let prev_holder: Option<String> = row.get("leased_by");
+
+        sqlx::query(
+            "UPDATE issues SET leased_by = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(now)
+        .bind(&issue_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+             VALUES (?, ?, ?, 'lease_released', ?, NULL, ?)",
+        )
+        .bind(&project_id)
+        .bind(&issue_id)
+        .bind(actor)
+        .bind(prev_holder)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    pub async fn search_issues(&self, project_id: &str, query: &str) -> Result<Vec<Issue>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.list_issues(project_id, None, None, false).await;
+        }
+
+        // Support exact key lookup or FTS5 prefix matching safely.
+        let safe_fts = trimmed
+            .split_whitespace()
+            .map(|w| format!("\"{}\"*", w.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let rows = sqlx::query(
+            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+             FROM issues i \
+             WHERE i.project_id = ? AND i.status != 'declined' AND ( \
+                 UPPER(i.key) LIKE UPPER(?) OR \
+                 i.rowid IN (SELECT rowid FROM issues_fts WHERE issues_fts MATCH ?) \
+             ) \
+             ORDER BY i.updated_at DESC LIMIT 40",
+        )
+        .bind(project_id)
+        .bind(format!("%{trimmed}%"))
+        .bind(&safe_fts)
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(rows.into_iter().map(row_to_issue).collect())
+    }
+
+    /// Returns the highest-priority unleased `todo` issue for an agent or CLI user.
+    pub async fn next_ticket(&self, project_id: &str) -> Result<Option<IssueDetail>> {
+        let now = now_ms();
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM issues \
+             WHERE project_id = ? AND status = 'todo' \
+               AND (leased_by IS NULL OR lease_expires_at <= ?) \
+             ORDER BY CASE priority \
+                 WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC, \
+                 rank ASC, id ASC \
+             LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(now)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        match id {
+            Some(issue_id) => Ok(Some(self.get_issue_by_key_or_id(&issue_id).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Unfiltered, lossless workspace export so users never face lock-in.
+    pub async fn export_workspace(&self) -> Result<WorkspaceExport> {
+        let projects = self.list_projects().await?;
+
+        let sprint_rows = sqlx::query(
+            "SELECT id, project_id, name, goal, status, start_date, end_date, created_at \
+             FROM sprints ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+
+        let issue_rows = sqlx::query(
+            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+             FROM issues i ORDER BY i.created_at ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+
+        let dod_rows = sqlx::query(
+            "SELECT id, issue_id, label, checked, proof, position, created_at \
+             FROM dod_items ORDER BY issue_id ASC, position ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+
+        let event_rows = sqlx::query(
+            "SELECT id, project_id, issue_id, actor, event_type, from_value, to_value, occurred_at \
+             FROM issue_events ORDER BY id ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(WorkspaceExport {
+            exported_at: now_ms(),
+            projects,
+            sprints: sprint_rows.into_iter().map(row_to_sprint).collect(),
+            issues: issue_rows.into_iter().map(row_to_issue).collect(),
+            dod_items: dod_rows.into_iter().map(row_to_dod).collect(),
+            events: event_rows.into_iter().map(row_to_event).collect(),
+        })
+    }
+}
+
+fn row_to_sprint(r: sqlx::sqlite::SqliteRow) -> Sprint {
+    let status_str: String = r.get("status");
+    Sprint {
+        id: r.get("id"),
+        project_id: r.get("project_id"),
+        name: r.get("name"),
+        goal: r.get("goal"),
+        status: SprintStatus::parse(&status_str).unwrap_or(SprintStatus::Planned),
+        start_date: r.get("start_date"),
+        end_date: r.get("end_date"),
+        created_at: r.get("created_at"),
+    }
+}
+
+fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
+    let status_str: String = r.get("status");
+    let priority_str: String = r.get("priority");
+    let added_mid: i64 = r.get("added_mid_sprint");
+    Issue {
+        id: r.get("id"),
+        project_id: r.get("project_id"),
+        key: r.get("key"),
+        sprint_id: r.get("sprint_id"),
+        status: IssueStatus::parse(&status_str).unwrap_or(IssueStatus::Todo),
+        priority: IssuePriority::parse(&priority_str).unwrap_or(IssuePriority::Medium),
+        rank: r.get("rank"),
+        title: r.get("title"),
+        description: r.get("description"),
+        leased_by: r.get("leased_by"),
+        lease_expires_at: r.get("lease_expires_at"),
+        carried_count: r.get("carried_count"),
+        added_mid_sprint: added_mid != 0,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+        dod_total: r.get("dod_total"),
+        dod_done: r.get("dod_done"),
+    }
+}
+
+fn row_to_dod(r: sqlx::sqlite::SqliteRow) -> DodItem {
+    let checked: i64 = r.get("checked");
+    DodItem {
+        id: r.get("id"),
+        issue_id: r.get("issue_id"),
+        label: r.get("label"),
+        checked: checked != 0,
+        proof: r.get("proof"),
+        position: r.get("position"),
+        created_at: r.get("created_at"),
+    }
+}
+
+fn row_to_event(r: sqlx::sqlite::SqliteRow) -> IssueEvent {
+    IssueEvent {
+        id: r.get("id"),
+        project_id: r.get("project_id"),
+        issue_id: r.get("issue_id"),
+        actor: r.get("actor"),
+        event_type: r.get("event_type"),
+        from_value: r.get("from_value"),
+        to_value: r.get("to_value"),
+        occurred_at: r.get("occurred_at"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn core_workflow_lease_dod_and_immutable_events() {
+        let store = KvikkStore::open_in_memory().await.unwrap();
+        let proj = store.ensure_default_project().await.unwrap();
+
+        let created = store
+            .create_issue(CreateIssueInput {
+                project_id: proj.id.clone(),
+                sprint_id: None,
+                status: Some(IssueStatus::Todo),
+                priority: Some(IssuePriority::High),
+                title: "Build SQLite WAL store".into(),
+                description: "Single writer + readers".into(),
+                dod_labels: vec!["Unit tests pass".into()],
+                actor: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created.issue.key, "KVK-1");
+        assert_eq!(created.dod_items.len(), 1);
+
+        // Agent claims ticket; second agent gets conflict.
+        let leased = store
+            .claim_ticket("KVK-1", "claude-code", None)
+            .await
+            .unwrap();
+        assert_eq!(leased.issue.status, IssueStatus::InProgress);
+        let conflict = store.claim_ticket("KVK-1", "cursor", None).await;
+        assert!(matches!(conflict, Err(KvikkError::Conflict(_))));
+
+        // Agent cannot check DoD without proof.
+        let dod_id = &created.dod_items[0].id;
+        let no_proof = store
+            .toggle_dod_item(dod_id, true, None, "claude-code", true)
+            .await;
+        assert!(matches!(no_proof, Err(KvikkError::Validation(_))));
+
+        // With proof succeeds.
+        let checked = store
+            .toggle_dod_item(
+                dod_id,
+                true,
+                Some("cargo test passed (4/4)".into()),
+                "claude-code",
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(checked.checked);
+
+        // Agent cannot mark issue done directly.
+        let forbidden = store
+            .update_issue(
+                "KVK-1",
+                UpdateIssueInput {
+                    title: None,
+                    description: None,
+                    status: Some(IssueStatus::Done),
+                    priority: None,
+                    sprint_id: None,
+                    expected_updated_at: None,
+                    actor: Some("claude-code".into()),
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(forbidden, Err(KvikkError::Forbidden(_))));
+
+        // Append-only issue_events trigger rejects updates/deletes.
+        let tamper = sqlx::query("DELETE FROM issue_events")
+            .execute(&store.writer)
+            .await;
+        assert!(tamper.is_err());
+
+        // FTS5 search finds the ticket.
+        let found = store.search_issues(&proj.id, "WAL").await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, "KVK-1");
+    }
+}

@@ -1,0 +1,228 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueStatus {
+    Triage,
+    Todo,
+    InProgress,
+    InReview,
+    Done,
+    Declined,
+}
+
+impl IssueStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::InReview => "in_review",
+            Self::Done => "done",
+            Self::Declined => "declined",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "triage" => Some(Self::Triage),
+            "todo" => Some(Self::Todo),
+            "in_progress" => Some(Self::InProgress),
+            "in_review" => Some(Self::InReview),
+            "done" => Some(Self::Done),
+            "declined" => Some(Self::Declined),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssuePriority {
+    Low,
+    Medium,
+    High,
+    Urgent,
+}
+
+impl IssuePriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Urgent => "urgent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "urgent" => Some(Self::Urgent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SprintStatus {
+    Planned,
+    Active,
+    Completed,
+}
+
+impl SprintStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Active => "active",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "planned" => Some(Self::Planned),
+            "active" => Some(Self::Active),
+            "completed" => Some(Self::Completed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub next_seq: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sprint {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub goal: String,
+    pub status: SprintStatus,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DodItem {
+    pub id: String,
+    pub issue_id: String,
+    pub label: String,
+    pub checked: bool,
+    pub proof: Option<String>,
+    pub position: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Issue {
+    pub id: String,
+    pub project_id: String,
+    pub key: String,
+    pub sprint_id: Option<String>,
+    pub status: IssueStatus,
+    pub priority: IssuePriority,
+    #[serde(skip_serializing)]
+    pub rank: Vec<u8>,
+    pub title: String,
+    pub description: String,
+    pub leased_by: Option<String>,
+    pub lease_expires_at: Option<i64>,
+    pub carried_count: i64,
+    pub added_mid_sprint: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub dod_total: i64,
+    pub dod_done: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueDetail {
+    pub issue: Issue,
+    pub dod_items: Vec<DodItem>,
+    pub events: Vec<IssueEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueEvent {
+    pub id: i64,
+    pub project_id: String,
+    pub issue_id: String,
+    pub actor: String,
+    pub event_type: String,
+    pub from_value: Option<String>,
+    pub to_value: Option<String>,
+    pub occurred_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateProjectInput {
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateSprintInput {
+    pub project_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub goal: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateIssueInput {
+    pub project_id: String,
+    pub sprint_id: Option<String>,
+    pub status: Option<IssueStatus>,
+    pub priority: Option<IssuePriority>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub dod_labels: Vec<String>,
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateIssueInput {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<IssueStatus>,
+    pub priority: Option<IssuePriority>,
+    pub sprint_id: Option<Option<String>>,
+    pub expected_updated_at: Option<i64>,
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoveIssueInput {
+    pub status: IssueStatus,
+    pub sprint_id: Option<Option<String>>,
+    pub before_issue_id: Option<String>,
+    pub after_issue_id: Option<String>,
+    pub expected_updated_at: Option<i64>,
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceExport {
+    pub exported_at: i64,
+    pub projects: Vec<Project>,
+    pub sprints: Vec<Sprint>,
+    pub issues: Vec<Issue>,
+    pub dod_items: Vec<DodItem>,
+    pub events: Vec<IssueEvent>,
+}
