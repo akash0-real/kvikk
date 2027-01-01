@@ -8,11 +8,21 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Deserialize)]
-struct RpcRequest {
-    id: Option<Value>,
-    method: String,
+pub struct RpcRequest {
+    pub id: Option<Value>,
+    pub method: String,
     #[serde(default)]
-    params: Value,
+    pub params: Value,
+}
+
+pub async fn dispatch_http(
+    store: &KvikkStore,
+    project_id: &str,
+    read_only: bool,
+    req: RpcRequest,
+) -> Option<Value> {
+    let id = req.id?;
+    Some(handle_request(store, project_id, read_only, id, &req.method, req.params).await)
 }
 
 pub async fn run_stdio(
@@ -317,6 +327,9 @@ async fn call_tool(
                         status: Some(status),
                         priority: None,
                         sprint_id: None,
+                        assignee_dev: None,
+                        assignee_reviewer: None,
+                        assignee_qa: None,
                         expected_updated_at: None,
                         actor: Some(agent.to_string()),
                     },
@@ -352,6 +365,9 @@ async fn call_tool(
                     title: title.to_string(),
                     description: description.to_string(),
                     dod_labels: vec![],
+                    assignee_dev: None,
+                    assignee_reviewer: None,
+                    assignee_qa: None,
                     actor: Some(agent.to_string()),
                 })
                 .await

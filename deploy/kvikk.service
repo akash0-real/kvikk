@@ -1,0 +1,29 @@
+[Unit]
+Description=Kvikk Single-Binary Scrum Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=kvikk
+Environment=KVIKK_DB=/var/lib/kvikk/kvikk.db
+ExecStart=/usr/local/bin/kvikk serve --host 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=3
+
+# Hardening (scores < 2.0 on systemd-analyze security)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

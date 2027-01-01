@@ -25,6 +25,9 @@ export function IssueDetailModal({
   const [newDod, setNewDod] = useState('');
   const [draftTitle, setDraftTitle] = useState<string | null>(null);
   const [draftDesc, setDraftDesc] = useState<string | null>(null);
+  const [draftDev, setDraftDev] = useState<string | null>(null);
+  const [draftReviewer, setDraftReviewer] = useState<string | null>(null);
+  const [draftQa, setDraftQa] = useState<string | null>(null);
 
   const detailQuery = useQuery({
     queryKey: ['issue', issueKey],
@@ -46,6 +49,9 @@ export function IssueDetailModal({
       invalidateAll();
       setDraftTitle(null);
       setDraftDesc(null);
+      setDraftDev(null);
+      setDraftReviewer(null);
+      setDraftQa(null);
       onNotify('Ticket updated');
     },
     onError: (err: Error) => onNotify(err.message),
@@ -84,6 +90,10 @@ export function IssueDetailModal({
     updateMut.mutate({
       title: draftTitle ?? detail.issue.title,
       description: draftDesc ?? detail.issue.description,
+      assignee_dev: draftDev !== null ? draftDev || null : undefined,
+      assignee_reviewer:
+        draftReviewer !== null ? draftReviewer || null : undefined,
+      assignee_qa: draftQa !== null ? draftQa || null : undefined,
       expected_updated_at: detail.issue.updated_at,
     });
   };
@@ -106,6 +116,9 @@ export function IssueDetailModal({
       onClose={() => {
         setDraftTitle(null);
         setDraftDesc(null);
+        setDraftDev(null);
+        setDraftReviewer(null);
+        setDraftQa(null);
         onClose();
       }}
     >
@@ -184,6 +197,36 @@ export function IssueDetailModal({
               </div>
             </div>
 
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="detail-dev">Dev owner</label>
+                <input
+                  id="detail-dev"
+                  value={draftDev ?? detail.issue.assignee_dev ?? ''}
+                  onChange={(e) => setDraftDev(e.target.value)}
+                  placeholder="Unassigned"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="detail-reviewer">Reviewer</label>
+                <input
+                  id="detail-reviewer"
+                  value={draftReviewer ?? detail.issue.assignee_reviewer ?? ''}
+                  onChange={(e) => setDraftReviewer(e.target.value)}
+                  placeholder="Unassigned"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="detail-qa">QA owner</label>
+                <input
+                  id="detail-qa"
+                  value={draftQa ?? detail.issue.assignee_qa ?? ''}
+                  onChange={(e) => setDraftQa(e.target.value)}
+                  placeholder="Unassigned"
+                />
+              </div>
+            </div>
+
             <label htmlFor="detail-desc">Description (Markdown)</label>
             <textarea
               id="detail-desc"
@@ -192,7 +235,11 @@ export function IssueDetailModal({
               placeholder="Write acceptance criteria or notes..."
             />
 
-            {(draftTitle !== null || draftDesc !== null) && (
+            {(draftTitle !== null ||
+              draftDesc !== null ||
+              draftDev !== null ||
+              draftReviewer !== null ||
+              draftQa !== null) && (
               <div>
                 <button type="submit" className="btn-primary">
                   Save changes

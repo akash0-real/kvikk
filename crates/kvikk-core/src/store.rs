@@ -73,9 +73,7 @@ impl KvikkStore {
             }
         }
 
-        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
-            .execute(&store.writer)
-            .await?;
+        apply_migrations(&store.writer).await?;
         Ok(store)
     }
 
@@ -89,9 +87,7 @@ impl KvikkStore {
             .connect_with(opts)
             .await?;
 
-        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
-            .execute(&pool)
-            .await?;
+        apply_migrations(&pool).await?;
         Ok(Self {
             writer: pool.clone(),
             reader: pool,
@@ -312,6 +308,7 @@ impl KvikkStore {
         let mut sql = String::from(
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -346,6 +343,7 @@ impl KvikkStore {
         let row = sqlx::query(
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -437,8 +435,9 @@ impl KvikkStore {
         sqlx::query(
             "INSERT INTO issues \
              (id, project_id, key, sprint_id, status, priority, rank, title, description, \
+              assignee_dev, assignee_reviewer, assignee_qa, \
               carried_count, added_mid_sprint, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
         )
         .bind(&issue_id)
         .bind(&input.project_id)
@@ -449,6 +448,9 @@ impl KvikkStore {
         .bind(&new_rank)
         .bind(&title)
         .bind(input.description.trim())
+        .bind(clean_opt(input.assignee_dev))
+        .bind(clean_opt(input.assignee_reviewer))
+        .bind(clean_opt(input.assignee_qa))
         .bind(if added_mid_sprint { 1 } else { 0 })
         .bind(now)
         .bind(now)
@@ -499,7 +501,8 @@ impl KvikkStore {
         let now = now_ms();
 
         let existing = sqlx::query(
-            "SELECT id, project_id, status, priority, sprint_id, title, description, updated_at \
+            "SELECT id, project_id, status, priority, sprint_id, title, description, \
+                    assignee_dev, assignee_reviewer, assignee_qa, updated_at \
              FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
         )
         .bind(key_or_id)
@@ -515,6 +518,9 @@ impl KvikkStore {
         let old_sprint_id: Option<String> = existing.get("sprint_id");
         let old_title: String = existing.get("title");
         let old_description: String = existing.get("description");
+        let old_dev: Option<String> = existing.get("assignee_dev");
+        let old_reviewer: Option<String> = existing.get("assignee_reviewer");
+        let old_qa: Option<String> = existing.get("assignee_qa");
         let old_updated_at: i64 = existing.get("updated_at");
 
         if let Some(expected) = input.expected_updated_at
@@ -554,13 +560,20 @@ impl KvikkStore {
             .map(|p| p.as_str().to_string())
             .unwrap_or(old_priority);
         let new_sprint_id = input.sprint_id.unwrap_or(old_sprint_id);
+        let new_dev = input.assignee_dev.map(clean_opt).unwrap_or(old_dev);
+        let new_reviewer = input
+            .assignee_reviewer
+            .map(clean_opt)
+            .unwrap_or(old_reviewer);
+        let new_qa = input.assignee_qa.map(clean_opt).unwrap_or(old_qa);
         let actor = input
             .actor
             .unwrap_or_else(|| if is_agent { "agent" } else { "human" }.to_string());
 
         sqlx::query(
             "UPDATE issues \
-             SET title = ?, description = ?, status = ?, priority = ?, sprint_id = ?, updated_at = ? \
+             SET title = ?, description = ?, status = ?, priority = ?, sprint_id = ?, \
+                 assignee_dev = ?, assignee_reviewer = ?, assignee_qa = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(&new_title)
@@ -568,6 +581,9 @@ impl KvikkStore {
         .bind(&new_status)
         .bind(&new_priority)
         .bind(&new_sprint_id)
+        .bind(&new_dev)
+        .bind(&new_reviewer)
+        .bind(&new_qa)
         .bind(now)
         .bind(&issue_id)
         .execute(&mut *tx)
@@ -1002,6 +1018,7 @@ impl KvikkStore {
         let rows = sqlx::query(
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -1058,6 +1075,7 @@ impl KvikkStore {
         let issue_rows = sqlx::query(
             "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.leased_by, i.lease_expires_at, \
+                    i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
@@ -1091,6 +1109,32 @@ impl KvikkStore {
     }
 }
 
+fn clean_opt(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
+    sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+        .execute(pool)
+        .await?;
+
+    let cols: Vec<String> = sqlx::query("PRAGMA table_info(issues)")
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|r| r.get::<String, _>("name"))
+        .collect();
+
+    for col in ["assignee_dev", "assignee_reviewer", "assignee_qa"] {
+        if !cols.iter().any(|c| c == col) {
+            let ddl = format!("ALTER TABLE issues ADD COLUMN {col} TEXT");
+            sqlx::query(&ddl).execute(pool).await?;
+        }
+    }
+
+    Ok(())
+}
+
 fn row_to_sprint(r: sqlx::sqlite::SqliteRow) -> Sprint {
     let status_str: String = r.get("status");
     Sprint {
@@ -1121,6 +1165,9 @@ fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
         description: r.get("description"),
         leased_by: r.get("leased_by"),
         lease_expires_at: r.get("lease_expires_at"),
+        assignee_dev: r.get("assignee_dev"),
+        assignee_reviewer: r.get("assignee_reviewer"),
+        assignee_qa: r.get("assignee_qa"),
         carried_count: r.get("carried_count"),
         added_mid_sprint: added_mid != 0,
         created_at: r.get("created_at"),
@@ -1174,12 +1221,17 @@ mod tests {
                 title: "Build SQLite WAL store".into(),
                 description: "Single writer + readers".into(),
                 dod_labels: vec!["Unit tests pass".into()],
+                assignee_dev: Some("akash".into()),
+                assignee_reviewer: Some("sam".into()),
+                assignee_qa: None,
                 actor: None,
             })
             .await
             .unwrap();
 
         assert_eq!(created.issue.key, "KVK-1");
+        assert_eq!(created.issue.assignee_dev.as_deref(), Some("akash"));
+        assert_eq!(created.issue.assignee_reviewer.as_deref(), Some("sam"));
         assert_eq!(created.dod_items.len(), 1);
 
         // Agent claims ticket; second agent gets conflict.
@@ -1221,6 +1273,9 @@ mod tests {
                     status: Some(IssueStatus::Done),
                     priority: None,
                     sprint_id: None,
+                    assignee_dev: None,
+                    assignee_reviewer: None,
+                    assignee_qa: None,
                     expected_updated_at: None,
                     actor: Some("claude-code".into()),
                 },

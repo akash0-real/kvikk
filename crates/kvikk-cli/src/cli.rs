@@ -65,6 +65,9 @@ pub async fn cmd_triage(
             title,
             description,
             dod_labels: vec![],
+            assignee_dev: None,
+            assignee_reviewer: None,
+            assignee_qa: None,
             actor: Some("cli".to_string()),
         })
         .await?;

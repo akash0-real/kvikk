@@ -194,9 +194,17 @@ function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
       <p className="card-title">{issue.title}</p>
       {(issue.dod_total > 0 ||
         leaseActive ||
+        issue.assignee_dev ||
+        issue.assignee_reviewer ||
+        issue.assignee_qa ||
         issue.carried_count > 0 ||
         issue.added_mid_sprint) ? (
         <div className="card-meta">
+          {issue.assignee_dev ? <span>dev:{issue.assignee_dev}</span> : null}
+          {issue.assignee_reviewer ? (
+            <span>rev:{issue.assignee_reviewer}</span>
+          ) : null}
+          {issue.assignee_qa ? <span>qa:{issue.assignee_qa}</span> : null}
           {issue.dod_total > 0 ? (
             <span>
               DoD {issue.dod_done}/{issue.dod_total}

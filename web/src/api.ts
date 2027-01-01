@@ -50,6 +50,9 @@ export interface Issue {
   description: string;
   leased_by: string | null;
   lease_expires_at: number | null;
+  assignee_dev: string | null;
+  assignee_reviewer: string | null;
+  assignee_qa: string | null;
   carried_count: number;
   added_mid_sprint: boolean;
   created_at: number;
@@ -139,6 +142,9 @@ export const api = {
     title: string;
     description?: string;
     dod_labels?: string[];
+    assignee_dev?: string | null;
+    assignee_reviewer?: string | null;
+    assignee_qa?: string | null;
   }) =>
     req<IssueDetail>('/api/issues', {
       method: 'POST',
@@ -153,6 +159,9 @@ export const api = {
       status?: IssueStatus;
       priority?: IssuePriority;
       sprint_id?: string | null;
+      assignee_dev?: string | null;
+      assignee_reviewer?: string | null;
+      assignee_qa?: string | null;
       expected_updated_at?: number;
     },
   ) =>

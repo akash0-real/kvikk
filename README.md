@@ -36,4 +36,4 @@ cargo run -- export > backup.json
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE](LICENSE).
