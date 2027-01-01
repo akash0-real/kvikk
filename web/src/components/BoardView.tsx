@@ -193,6 +193,8 @@ function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
       </div>
       <p className="card-title">{issue.title}</p>
       {(issue.dod_total > 0 ||
+        issue.subtask_total > 0 ||
+        issue.tags.length > 0 ||
         leaseActive ||
         issue.story_points !== null ||
         issue.assignee_dev ||
@@ -203,6 +205,14 @@ function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
         <div className="card-meta">
           {issue.story_points !== null ? (
             <span>{issue.story_points} pts</span>
+          ) : null}
+          {issue.tags.map((t) => (
+            <span key={t}>#{t}</span>
+          ))}
+          {issue.subtask_total > 0 ? (
+            <span>
+              Sub {issue.subtask_done}/{issue.subtask_total}
+            </span>
           ) : null}
           {issue.assignee_dev ? <span>dev:{issue.assignee_dev}</span> : null}
           {issue.assignee_reviewer ? (

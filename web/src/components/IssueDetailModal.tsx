@@ -23,6 +23,9 @@ export function IssueDetailModal({
 }: IssueDetailModalProps) {
   const qc = useQueryClient();
   const [newDod, setNewDod] = useState('');
+  const [newSubtask, setNewSubtask] = useState('');
+  const [newComment, setNewComment] = useState('');
+  const [draftTags, setDraftTags] = useState<string | null>(null);
   const [voterName, setVoterName] = useState(() => {
     try {
       return localStorage.getItem('kvikk-voter') || 'me';
@@ -56,6 +59,7 @@ export function IssueDetailModal({
       invalidateAll();
       setDraftTitle(null);
       setDraftDesc(null);
+      setDraftTags(null);
       setDraftDev(null);
       setDraftReviewer(null);
       setDraftQa(null);
@@ -111,12 +115,56 @@ export function IssueDetailModal({
     onError: (err: Error) => onNotify(err.message),
   });
 
+  const addSubtaskMut = useMutation({
+    mutationFn: (title: string) =>
+      api.createIssue({
+        project_id: detail!.issue.project_id,
+        parent_id: detail!.issue.id,
+        sprint_id: detail!.issue.sprint_id,
+        status: 'todo',
+        title,
+      }),
+    onSuccess: () => {
+      setNewSubtask('');
+      invalidateAll();
+    },
+    onError: (err: Error) => onNotify(err.message),
+  });
+
+  const toggleSubtaskMut = useMutation({
+    mutationFn: ({ key, done }: { key: string; done: boolean }) =>
+      api.updateIssue(key, { status: done ? 'done' : 'todo' }),
+    onSuccess: () => invalidateAll(),
+  });
+
+  const addCommentMut = useMutation({
+    mutationFn: (body: string) =>
+      api.addComment(issueKey!, voterName.trim() || 'human', body),
+    onSuccess: () => {
+      setNewComment('');
+      invalidateAll();
+    },
+    onError: (err: Error) => onNotify(err.message),
+  });
+
+  const deleteCommentMut = useMutation({
+    mutationFn: (id: string) => api.deleteComment(id),
+    onSuccess: () => invalidateAll(),
+  });
+
   const handleSaveText = (e: FormEvent) => {
     e.preventDefault();
     if (!detail) return;
     updateMut.mutate({
       title: draftTitle ?? detail.issue.title,
       description: draftDesc ?? detail.issue.description,
+      tags:
+        draftTags !== null
+          ? draftTags
+              .split(',')
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : undefined,
       assignee_dev: draftDev !== null ? draftDev || null : undefined,
       assignee_reviewer:
         draftReviewer !== null ? draftReviewer || null : undefined,
@@ -143,6 +191,7 @@ export function IssueDetailModal({
       onClose={() => {
         setDraftTitle(null);
         setDraftDesc(null);
+        setDraftTags(null);
         setDraftDev(null);
         setDraftReviewer(null);
         setDraftQa(null);
@@ -254,6 +303,14 @@ export function IssueDetailModal({
               </div>
             </div>
 
+            <label htmlFor="detail-tags">Tags (comma separated)</label>
+            <input
+              id="detail-tags"
+              value={draftTags ?? detail.issue.tags.join(', ')}
+              onChange={(e) => setDraftTags(e.target.value)}
+              placeholder="backend, bug, perf"
+            />
+
             <label htmlFor="detail-desc">Description (Markdown)</label>
             <textarea
               id="detail-desc"
@@ -264,6 +321,7 @@ export function IssueDetailModal({
 
             {(draftTitle !== null ||
               draftDesc !== null ||
+              draftTags !== null ||
               draftDev !== null ||
               draftReviewer !== null ||
               draftQa !== null) && (
@@ -433,6 +491,94 @@ export function IssueDetailModal({
               />
               <button type="submit" className="btn-ghost">
                 Add
+              </button>
+            </form>
+          </div>
+
+          {/* Subtasks */}
+          {!detail.issue.parent_id ? (
+            <div className="field">
+              <label>
+                Subtasks ({detail.issue.subtask_done}/{detail.issue.subtask_total})
+              </label>
+              {detail.subtasks.length > 0 ? (
+                <div className="dod-list">
+                  {detail.subtasks.map((sub) => (
+                    <div key={sub.id} className="dod-item">
+                      <label className="dod-check-label">
+                        <input
+                          type="checkbox"
+                          checked={sub.status === 'done'}
+                          onChange={(e) =>
+                            toggleSubtaskMut.mutate({
+                              key: sub.key,
+                              done: e.target.checked,
+                            })
+                          }
+                        />
+                        <span>
+                          <span className="issue-key">{sub.key}</span> {sub.title}
+                        </span>
+                      </label>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (newSubtask.trim()) addSubtaskMut.mutate(newSubtask.trim());
+                }}
+                className="dod-add-row"
+              >
+                <input
+                  value={newSubtask}
+                  onChange={(e) => setNewSubtask(e.target.value)}
+                  placeholder="Add subtask..."
+                />
+                <button type="submit" className="btn-ghost">
+                  Add
+                </button>
+              </form>
+            </div>
+          ) : null}
+
+          {/* Comments */}
+          <div className="field">
+            <label>Comments ({detail.comments.length})</label>
+            {detail.comments.length > 0 ? (
+              <div className="dod-list">
+                {detail.comments.map((c) => (
+                  <div key={c.id} className="dod-item">
+                    <div>
+                      <strong className="issue-key">{c.author}</strong>
+                      <p className="comment-body">{c.body}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-text"
+                      onClick={() => deleteCommentMut.mutate(c.id)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (newComment.trim()) addCommentMut.mutate(newComment.trim());
+              }}
+              className="dod-add-row"
+            >
+              <input
+                value={newComment}
+                onChange={(e) => setNewComment(e.target.value)}
+                placeholder="Write a comment or blocker note..."
+              />
+              <button type="submit" className="btn-ghost">
+                Post
               </button>
             </form>
           </div>

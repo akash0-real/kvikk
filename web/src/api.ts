@@ -43,11 +43,13 @@ export interface Issue {
   id: string;
   project_id: string;
   key: string;
+  parent_id: string | null;
   sprint_id: string | null;
   status: IssueStatus;
   priority: IssuePriority;
   title: string;
   description: string;
+  tags: string[];
   leased_by: string | null;
   lease_expires_at: number | null;
   assignee_dev: string | null;
@@ -61,6 +63,16 @@ export interface Issue {
   updated_at: number;
   dod_total: number;
   dod_done: number;
+  subtask_total: number;
+  subtask_done: number;
+}
+
+export interface IssueComment {
+  id: string;
+  issue_id: string;
+  author: string;
+  body: string;
+  created_at: number;
 }
 
 export interface IssueEvent {
@@ -84,6 +96,8 @@ export interface PokerVote {
 export interface IssueDetail {
   issue: Issue;
   dod_items: DodItem[];
+  subtasks: Issue[];
+  comments: IssueComment[];
   poker_votes: PokerVote[];
   events: IssueEvent[];
 }
@@ -219,11 +233,13 @@ export const api = {
 
   createIssue: (body: {
     project_id: string;
+    parent_id?: string | null;
     sprint_id?: string | null;
     status?: IssueStatus;
     priority?: IssuePriority;
     title: string;
     description?: string;
+    tags?: string[];
     dod_labels?: string[];
     assignee_dev?: string | null;
     assignee_reviewer?: string | null;
@@ -242,6 +258,7 @@ export const api = {
       status?: IssueStatus;
       priority?: IssuePriority;
       sprint_id?: string | null;
+      tags?: string[];
       assignee_dev?: string | null;
       assignee_reviewer?: string | null;
       assignee_qa?: string | null;
@@ -364,4 +381,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(dump),
     }),
+
+  addComment: (keyOrId: string, author: string, body: string) =>
+    req<IssueComment>(`/api/issues/${encodeURIComponent(keyOrId)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ author, body }),
+    }),
+
+  deleteComment: (commentId: string) =>
+    req<void>(`/api/comments/${encodeURIComponent(commentId)}`, {
+      method: 'DELETE',
+    }),
+
+  authStatus: () =>
+    req<{ auth_enabled: boolean; authenticated: boolean }>('/api/auth/status'),
+
+  authLogin: (token: string) =>
+    req<{ authenticated: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+
+  authLogout: () =>
+    req<{ authenticated: boolean }>('/api/auth/logout', { method: 'POST' }),
 };
