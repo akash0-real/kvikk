@@ -1,0 +1,34 @@
+core:
+  - changed-files:
+      - any-glob-to-any-file: 'crates/kvikk-core/**'
+
+cli:
+  - changed-files:
+      - any-glob-to-any-file: 'crates/kvikk-cli/**'
+
+web:
+  - changed-files:
+      - any-glob-to-any-file: 'web/**'
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file: '.github/**'
+
+ops:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'Dockerfile'
+          - 'deploy/**'
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: '**/*.md'
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'Cargo.toml'
+          - 'Cargo.lock'
+          - '**/Cargo.toml'
+          - 'web/package.json'
+          - 'web/package-lock.json'
