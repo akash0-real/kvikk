@@ -1,0 +1,744 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { api, type IssuePriority, type IssueStatus } from './api';
+import { BoardView } from './components/BoardView';
+import { IssueDetailModal } from './components/IssueDetailModal';
+import { ModalDialog } from './components/ModalDialog';
+
+type WorkspaceTab = 'board' | 'backlog' | 'triage';
+
+function useColorSchemeToggle() {
+  const getResolved = () => {
+    try {
+      const saved = localStorage.getItem('color-scheme');
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return window.matchMedia('(prefers-color-scheme: dark)').matches
+      ? 'dark'
+      : 'light';
+  };
+
+  const [scheme, setScheme] = useState<'light' | 'dark'>(getResolved);
+
+  const toggle = useCallback(() => {
+    const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const systemScheme = sysDark ? 'dark' : 'light';
+    const target = scheme === 'dark' ? 'light' : 'dark';
+    const meta = document.querySelector('meta[name="color-scheme"]');
+
+    try {
+      if (target === systemScheme) {
+        localStorage.removeItem('color-scheme');
+        if (meta) meta.setAttribute('content', 'light dark');
+      } else {
+        localStorage.setItem('color-scheme', target);
+        if (meta) meta.setAttribute('content', target);
+      }
+    } catch {
+      if (meta) meta.setAttribute('content', target);
+    }
+    setScheme(target);
+  }, [scheme]);
+
+  return { scheme, toggle };
+}
+
+export function App() {
+  const qc = useQueryClient();
+  const { scheme, toggle: toggleTheme } = useColorSchemeToggle();
+
+  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [tab, setTab] = useState<WorkspaceTab>('board');
+  const [activeIssueKey, setActiveIssueKey] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [sprintOpen, setSprintOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState('');
+  const [triageCursor, setTriageCursor] = useState(0);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Create ticket form state
+  const [title, setTitle] = useState('');
+  const [desc, setDesc] = useState('');
+  const [priority, setPriority] = useState<IssuePriority>('medium');
+  const [createStatus, setCreateStatus] = useState<IssueStatus>('todo');
+  const [dodText, setDodText] = useState('');
+
+  // Create sprint form state
+  const [sprintName, setSprintName] = useState('');
+  const [sprintGoal, setSprintGoal] = useState('');
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  const projectsQuery = useQuery({
+    queryKey: ['projects'],
+    queryFn: api.listProjects,
+  });
+
+  const projectId =
+    selectedProjectId || projectsQuery.data?.[0]?.id || '';
+
+  const sprintsQuery = useQuery({
+    queryKey: ['sprints', projectId],
+    queryFn: () => api.listSprints(projectId),
+    enabled: Boolean(projectId),
+  });
+
+  const activeSprint = useMemo(
+    () => sprintsQuery.data?.find((s) => s.status === 'active') ?? null,
+    [sprintsQuery.data],
+  );
+
+  const issuesQuery = useQuery({
+    queryKey: ['issues', projectId],
+    queryFn: () => api.listIssues({ project_id: projectId }),
+    enabled: Boolean(projectId),
+    refetchInterval: 5000,
+  });
+
+  const searchQuery = useQuery({
+    queryKey: ['search', projectId, searchText],
+    queryFn: () => api.listIssues({ project_id: projectId, q: searchText }),
+    enabled: Boolean(projectId) && searchOpen,
+  });
+
+  const allIssues = issuesQuery.data ?? [];
+  const triageIssues = useMemo(
+    () => allIssues.filter((i) => i.status === 'triage'),
+    [allIssues],
+  );
+  const backlogIssues = useMemo(
+    () => allIssues.filter((i) => i.status !== 'triage' && !i.sprint_id),
+    [allIssues],
+  );
+  const boardIssues = useMemo(() => {
+    const nonTriage = allIssues.filter((i) => i.status !== 'triage');
+    if (activeSprint) {
+      return nonTriage.filter((i) => i.sprint_id === activeSprint.id);
+    }
+    return nonTriage;
+  }, [allIssues, activeSprint]);
+
+  const createIssueMut = useMutation({
+    mutationFn: api.createIssue,
+    onSuccess: (created) => {
+      qc.invalidateQueries({ queryKey: ['issues', projectId] });
+      setTitle('');
+      setDesc('');
+      setDodText('');
+      setCreateOpen(false);
+      notify(`Created ${created.issue.key}`);
+    },
+    onError: (err: Error) => notify(err.message),
+  });
+
+  const moveIssueMut = useMutation({
+    mutationFn: (args: {
+      key: string;
+      status: IssueStatus;
+      before_issue_id?: string | null;
+      after_issue_id?: string | null;
+      expected_updated_at: number;
+    }) =>
+      api.moveIssue(args.key, {
+        status: args.status,
+        before_issue_id: args.before_issue_id,
+        after_issue_id: args.after_issue_id,
+        expected_updated_at: args.expected_updated_at,
+      }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['issues', projectId] }),
+    onError: (err: Error) => {
+      qc.invalidateQueries({ queryKey: ['issues', projectId] });
+      notify(err.message);
+    },
+  });
+
+  const quickUpdateMut = useMutation({
+    mutationFn: ({
+      key,
+      patch,
+    }: {
+      key: string;
+      patch: Parameters<typeof api.updateIssue>[1];
+    }) => api.updateIssue(key, patch),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['issues', projectId] }),
+    onError: (err: Error) => notify(err.message),
+  });
+
+  const createSprintMut = useMutation({
+    mutationFn: async () => {
+      const created = await api.createSprint(projectId, sprintName, sprintGoal);
+      return api.startSprint(created.id);
+    },
+    onSuccess: (sprint) => {
+      qc.invalidateQueries({ queryKey: ['sprints', projectId] });
+      setSprintName('');
+      setSprintGoal('');
+      setSprintOpen(false);
+      notify(`Started ${sprint.name}`);
+    },
+    onError: (err: Error) => notify(err.message),
+  });
+
+  const completeSprintMut = useMutation({
+    mutationFn: (id: string) => api.completeSprint(id),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['sprints', projectId] });
+      qc.invalidateQueries({ queryKey: ['issues', projectId] });
+      notify(
+        res.rolled_over > 0
+          ? `Sprint completed. ${res.rolled_over} unfinished tickets returned to backlog.`
+          : 'Sprint completed with zero carryover.',
+      );
+    },
+  });
+
+  // Global keyboard shortcuts (C create, Cmd/Ctrl+K search, 1/2/3 tabs, J/K + A/D triage)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
+
+      if (typing || createOpen || sprintOpen || searchOpen || activeIssueKey) {
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        setCreateStatus(tab === 'triage' ? 'triage' : 'todo');
+        setCreateOpen(true);
+      } else if (e.key === '/') {
+        e.preventDefault();
+        setSearchOpen(true);
+      } else if (e.key === '1') {
+        setTab('board');
+      } else if (e.key === '2') {
+        setTab('backlog');
+      } else if (e.key === '3') {
+        setTab('triage');
+      } else if (tab === 'triage' && triageIssues.length > 0) {
+        const clamped = Math.min(triageCursor, triageIssues.length - 1);
+        const current = triageIssues[clamped];
+        if (e.key.toLowerCase() === 'j') {
+          setTriageCursor(Math.min(clamped + 1, triageIssues.length - 1));
+        } else if (e.key.toLowerCase() === 'k') {
+          setTriageCursor(Math.max(clamped - 1, 0));
+        } else if (e.key.toLowerCase() === 'a' && current) {
+          quickUpdateMut.mutate({
+            key: current.key,
+            patch: {
+              status: 'todo',
+              sprint_id: activeSprint?.id ?? null,
+              expected_updated_at: current.updated_at,
+            },
+          });
+          notify(`Accepted ${current.key}`);
+        } else if (e.key.toLowerCase() === 'd' && current) {
+          quickUpdateMut.mutate({
+            key: current.key,
+            patch: {
+              status: 'declined',
+              expected_updated_at: current.updated_at,
+            },
+          });
+          notify(`Declined ${current.key}`);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeIssueKey,
+    activeSprint,
+    createOpen,
+    notify,
+    quickUpdateMut,
+    searchOpen,
+    sprintOpen,
+    tab,
+    triageCursor,
+    triageIssues,
+  ]);
+
+  const handleCreateSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!title.trim() || !projectId) return;
+    const dod_labels = dodText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    createIssueMut.mutate({
+      project_id: projectId,
+      sprint_id: createStatus === 'triage' ? null : (activeSprint?.id ?? null),
+      status: createStatus,
+      priority,
+      title: title.trim(),
+      description: desc.trim(),
+      dod_labels,
+    });
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-left">
+          <a href="/" className="brand" onClick={(e) => { e.preventDefault(); setTab('board'); }}>
+            <img src="/icon.svg" alt="" className="brand-mark" />
+            Kvikk
+          </a>
+
+          {projectsQuery.data && projectsQuery.data.length > 1 ? (
+            <select
+              className="project-select"
+              aria-label="Select project"
+              value={projectId}
+              onChange={(e) => setSelectedProjectId(e.target.value)}
+            >
+              {projectsQuery.data.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.key})
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          <div className="segmented" role="tablist" aria-label="Workspace views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'board'}
+              onClick={() => setTab('board')}
+            >
+              Board <span className="count-num">{boardIssues.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'backlog'}
+              onClick={() => setTab('backlog')}
+            >
+              Backlog <span className="count-num">{backlogIssues.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'triage'}
+              onClick={() => setTab('triage')}
+            >
+              Triage <span className="count-num">{triageIssues.length}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setSearchOpen(true)}
+          >
+            Search<span className="kbd">⌘K</span>
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={toggleTheme}
+            aria-label={`Switch to ${scheme === 'dark' ? 'light' : 'dark'} theme`}
+          >
+            {scheme === 'dark' ? 'Light' : 'Dark'}
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              setCreateStatus(tab === 'triage' ? 'triage' : 'todo');
+              setCreateOpen(true);
+            }}
+          >
+            New ticket<span className="kbd">C</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="subbar">
+        <div>
+          <h1 className="subbar-title">
+            {tab === 'board'
+              ? activeSprint
+                ? activeSprint.name
+                : 'Active board'
+              : tab === 'backlog'
+                ? 'Backlog'
+                : 'Triage inbox'}
+            {tab === 'board' && activeSprint?.goal ? (
+              <span className="subbar-meta">{activeSprint.goal}</span>
+            ) : null}
+            {tab === 'triage' ? (
+              <span className="subbar-meta">
+                Press J/K to navigate, A to accept, D to decline
+              </span>
+            ) : null}
+          </h1>
+        </div>
+
+        <div className="subbar-actions">
+          {tab === 'board' && !activeSprint ? (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setSprintOpen(true)}
+            >
+              Start sprint
+            </button>
+          ) : null}
+          {tab === 'board' && activeSprint ? (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => completeSprintMut.mutate(activeSprint.id)}
+            >
+              Complete sprint
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <main className="workspace-main">
+        {tab === 'board' ? (
+          <BoardView
+            issues={boardIssues}
+            onSelectIssue={setActiveIssueKey}
+            onMoveIssue={(args) => moveIssueMut.mutate(args)}
+          />
+        ) : null}
+
+        {tab === 'backlog' ? (
+          <div className="list-panel">
+            {backlogIssues.length === 0 ? (
+              <p className="empty-state">
+                Backlog is clear. Press C to capture a ticket.
+              </p>
+            ) : (
+              backlogIssues.map((issue) => (
+                <div key={issue.id} className="list-row">
+                  <button
+                    type="button"
+                    className="list-row-main"
+                    onClick={() => setActiveIssueKey(issue.key)}
+                  >
+                    <span className="issue-key">{issue.key}</span>
+                    <span className="list-row-title">{issue.title}</span>
+                    <span className="priority-text" data-priority={issue.priority}>
+                      {issue.priority}
+                    </span>
+                  </button>
+                  <div className="list-row-actions">
+                    {activeSprint ? (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        onClick={() => {
+                          quickUpdateMut.mutate({
+                            key: issue.key,
+                            patch: {
+                              sprint_id: activeSprint.id,
+                              expected_updated_at: issue.updated_at,
+                            },
+                          });
+                          notify(`Moved ${issue.key} to ${activeSprint.name}`);
+                        }}
+                      >
+                        Add to sprint
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        ) : null}
+
+        {tab === 'triage' ? (
+          <div className="list-panel">
+            {triageIssues.length === 0 ? (
+              <p className="empty-state">
+                Triage inbox is clear. Items filed via kvikk mcp or kvikk triage appear here.
+              </p>
+            ) : (
+              triageIssues.map((issue, idx) => (
+                <div
+                  key={issue.id}
+                  className={`list-row ${idx === Math.min(triageCursor, triageIssues.length - 1) ? 'is-selected' : ''}`}
+                >
+                  <button
+                    type="button"
+                    className="list-row-main"
+                    onClick={() => setActiveIssueKey(issue.key)}
+                  >
+                    <span className="issue-key">{issue.key}</span>
+                    <span className="list-row-title">{issue.title}</span>
+                    <span className="priority-text" data-priority={issue.priority}>
+                      {issue.priority}
+                    </span>
+                  </button>
+                  <div className="list-row-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => {
+                        quickUpdateMut.mutate({
+                          key: issue.key,
+                          patch: {
+                            status: 'todo',
+                            sprint_id: activeSprint?.id ?? null,
+                            expected_updated_at: issue.updated_at,
+                          },
+                        });
+                        notify(`Accepted ${issue.key}`);
+                      }}
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => {
+                        quickUpdateMut.mutate({
+                          key: issue.key,
+                          patch: {
+                            status: 'declined',
+                            expected_updated_at: issue.updated_at,
+                          },
+                        });
+                        notify(`Declined ${issue.key}`);
+                      }}
+                    >
+                      Decline
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        ) : null}
+      </main>
+
+      {/* Create Ticket Modal */}
+      <ModalDialog
+        open={createOpen}
+        title="New ticket"
+        onClose={() => setCreateOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setCreateOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="create-ticket-form"
+              className="btn-primary"
+              disabled={createIssueMut.isPending}
+            >
+              Create ticket
+            </button>
+          </>
+        }
+      >
+        <form id="create-ticket-form" onSubmit={handleCreateSubmit} className="field">
+          <div className="field">
+            <label htmlFor="new-title">Title</label>
+            <input
+              id="new-title"
+              autoFocus
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Ship SQLite WAL backup command"
+            />
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor="new-status">Status</label>
+              <select
+                id="new-status"
+                value={createStatus}
+                onChange={(e) => setCreateStatus(e.target.value as IssueStatus)}
+              >
+                <option value="todo">Todo</option>
+                <option value="triage">Triage inbox</option>
+                <option value="in_progress">In progress</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="new-priority">Priority</label>
+              <select
+                id="new-priority"
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as IssuePriority)}
+              >
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="urgent">Urgent</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor="new-desc">Description (Markdown)</label>
+            <textarea
+              id="new-desc"
+              value={desc}
+              onChange={(e) => setDesc(e.target.value)}
+              placeholder="Context, edge cases, or implementation notes"
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="new-dod">Definition of done (one item per line)</label>
+            <textarea
+              id="new-dod"
+              value={dodText}
+              onChange={(e) => setDodText(e.target.value)}
+              placeholder={'Unit tests pass\nDocs updated'}
+            />
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Start Sprint Modal */}
+      <ModalDialog
+        open={sprintOpen}
+        title="Start a sprint"
+        onClose={() => setSprintOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setSprintOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="create-sprint-form"
+              className="btn-primary"
+            >
+              Start sprint
+            </button>
+          </>
+        }
+      >
+        <form
+          id="create-sprint-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (sprintName.trim()) createSprintMut.mutate();
+          }}
+          className="field"
+        >
+          <div className="field">
+            <label htmlFor="sprint-name">Sprint name</label>
+            <input
+              id="sprint-name"
+              autoFocus
+              required
+              value={sprintName}
+              onChange={(e) => setSprintName(e.target.value)}
+              placeholder="Sprint 1"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="sprint-goal">Goal</label>
+            <input
+              id="sprint-goal"
+              value={sprintGoal}
+              onChange={(e) => setSprintGoal(e.target.value)}
+              placeholder="Ship local board and MCP tools"
+            />
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Search / Command Palette Modal */}
+      <ModalDialog
+        open={searchOpen}
+        title="Search tickets"
+        onClose={() => {
+          setSearchOpen(false);
+          setSearchText('');
+        }}
+      >
+        <div className="field">
+          <input
+            autoFocus
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            placeholder="Search by key (KVK-1), title, or description..."
+            aria-label="Search tickets"
+          />
+        </div>
+        <div className="list-panel">
+          {(searchQuery.data ?? []).length === 0 ? (
+            <p className="empty-state">No matching tickets.</p>
+          ) : (
+            (searchQuery.data ?? []).map((issue) => (
+              <div key={issue.id} className="list-row">
+                <button
+                  type="button"
+                  className="list-row-main"
+                  onClick={() => {
+                    setSearchOpen(false);
+                    setSearchText('');
+                    setActiveIssueKey(issue.key);
+                  }}
+                >
+                  <span className="issue-key">{issue.key}</span>
+                  <span className="list-row-title">{issue.title}</span>
+                  <span className="priority-text">{issue.status.replace('_', ' ')}</span>
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </ModalDialog>
+
+      <IssueDetailModal
+        issueKey={activeIssueKey}
+        sprints={sprintsQuery.data ?? []}
+        onClose={() => setActiveIssueKey(null)}
+        onNotify={notify}
+      />
+
+      {toast ? (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
+    </div>
+  );
+}
