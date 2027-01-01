@@ -1,39 +1,64 @@
 # Kvikk
 
-Kvikk is an open-source, single-binary Scrum board built in Rust for humans and AI coding agents. It runs locally on SQLite WAL with zero Docker containers, zero per-seat pricing, and a built-in MCP server.
+Kvikk is a free, open-source (GPL-3.0), single-binary Scrum board built in Rust for humans and AI coding agents. One binary serves the Swiss-Brutalist web PWA, REST API, live SSE stream, Streamable HTTP + stdio MCP server, and terminal CLI on top of SQLite WAL.
+
+## Features
+
+- **Core Scrum & Kanban:** Projects, Sprints (with rollover & `carried xN` tracking), Backlog, 4-column drag-and-drop Board (`O(1)` fractional-index rank), Subtasks, `#tags`, Comments, Multi-role ownership (`Dev`, `Reviewer`, `QA`), and zero-JQL filters.
+- **Built-in Ceremonies:** Inline blind Fibonacci Planning Poker, 3-column Sprint Retrospectives with 1-click ticket conversion, and 24h Async Standup Markdown digests.
+- **Triage Inbox & MCP Server:** Coding agents connect via `kvikk mcp` (stdio) or `POST /mcp` (`/mcp/readonly`), take 30-minute atomic ticket leases, verify Definition of Done checklists with proof, and file bugs into Triage without cluttering your board.
+- **Passive Flow Health:** Exact Hyndman-Fan Type-7 50/85/95 cycle-time SLEs from append-only `issue_events`, Aging WIP detection, Carryover Rate, and an inline SVG Sprint Burndown chart.
+- **GitHub & Migrations:** HMAC-SHA256 verified GitHub PR webhook auto-transitions (`POST /api/webhooks/github`), lossless JSON export/import, plus Jira JSON (ADF to Markdown) and Linear CSV importers.
+- **Zero "SSO Tax":** Local mode requires no login. For self-hosted teams, enable Free OIDC (Google, Authentik, Keycloak, Pocket ID), GitHub OAuth2, or a shared `KVIKK_API_TOKEN`.
 
 ## Quickstart
 
-Build the embedded web UI and start the server:
-
 ```bash
-cd web && npm install && npm run build
+cd web && npm ci && npm run build
 cd .. && cargo run -- serve
 ```
 
-Open `http://127.0.0.1:8080`. Keyboard shortcuts: `C` creates a ticket, `Cmd/Ctrl + K` or `/` searches via FTS5, `1`/`2`/`3` switches between Board, Backlog, and Triage, and `J`/`K`/`A`/`D` triages inbox items.
+Open `http://127.0.0.1:8080`. Keyboard shortcuts: `C` new ticket, `Cmd/Ctrl+K` or `/` search, `1`-`5` switch views (`Board`, `Backlog`, `Triage`, `Retro`, `Health`), `J`/`K`/`A`/`D` triage inbox.
 
-## CLI & Built-in MCP Server
+## CLI & MCP Commands
 
 ```bash
-# Run the MCP server over stdio for Claude Code, Cursor, or Codex
-cargo run -- mcp
-cargo run -- mcp --read-only
+kvikk serve --host 127.0.0.1 --port 8080
+kvikk mcp [--read-only]
+kvikk skill show
 
-# Terminal workflow
-cargo run -- triage "Fix WAL checkpoint race"
-cargo run -- next --json
-cargo run -- start KVK-1
-cargo run -- skill show
-cargo run -- export > backup.json
+kvikk list [--status todo]
+kvikk create "Ship WAL backup" --priority high
+kvikk triage "Fix Safari dialog backdrop"
+kvikk next [--json]
+kvikk start KVK-1
+kvikk check <dod_id> --proof "cargo test passed"
+kvikk done KVK-1
+kvikk standup [--hours 24]
+
+kvikk backup kvikk-backup.db
+kvikk export > workspace.json
+kvikk import workspace.json
+kvikk import-jira jira-export.json
+kvikk import-linear linear-export.csv
 ```
 
-## Architecture
+## Self-Hosting & Free SSO Configuration
 
-- `crates/kvikk-core`: SQLite WAL (1 dedicated writer + 8 readers, `busy_timeout=5000`, `VACUUM INTO` pre-migration backups), `O(1)` byte-slice fractional-index rank, append-only `issue_events` triggers, scoped FTS5 search, atomic agent leases with TTL, and Definition of Done (DoD) proof rules.
-- `crates/kvikk-cli`: Single binary combining the Axum REST API, embedded Vite PWA (`rust-embed`), JSON-RPC 2.0 MCP stdio server, and terminal CLI.
-- `web/`: React + TypeScript + TanStack Query + `@atlaskit/pragmatic-drag-and-drop` PWA using native `<dialog closedby="any">` modals and CSS `light-dark()` color schemes.
+Use `Dockerfile` or `deploy/kvikk.service` behind Caddy/Traefik. Optional environment variables:
+
+```bash
+KVIKK_DB=/var/lib/kvikk/kvikk.db
+KVIKK_PUBLIC_URL=https://kvikk.example.com
+KVIKK_API_TOKEN=...                 # Bearer token + token login
+KVIKK_GITHUB_WEBHOOK_SECRET=...     # HMAC-SHA256 for /api/webhooks/github
+KVIKK_GITHUB_CLIENT_ID=...          # GitHub OAuth2
+KVIKK_GITHUB_CLIENT_SECRET=...
+KVIKK_OIDC_ISSUER=...               # Free OIDC (Authentik, Keycloak, Pocket ID, Google)
+KVIKK_OIDC_CLIENT_ID=...
+KVIKK_OIDC_CLIENT_SECRET=...
+```
 
 ## License
 
-GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE](LICENSE).
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).
