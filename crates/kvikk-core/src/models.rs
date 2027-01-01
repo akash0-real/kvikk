@@ -133,7 +133,7 @@ pub struct Issue {
     pub sprint_id: Option<String>,
     pub status: IssueStatus,
     pub priority: IssuePriority,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub rank: Vec<u8>,
     pub title: String,
     pub description: String,
@@ -238,14 +238,57 @@ pub struct MoveIssueInput {
     pub actor: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceExport {
     pub exported_at: i64,
     pub projects: Vec<Project>,
     pub sprints: Vec<Sprint>,
     pub issues: Vec<Issue>,
     pub dod_items: Vec<DodItem>,
+    #[serde(default)]
     pub events: Vec<IssueEvent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BulkUpdateIssuesInput {
+    pub keys: Vec<String>,
+    pub status: Option<IssueStatus>,
+    pub priority: Option<IssuePriority>,
+    pub sprint_id: Option<Option<String>>,
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkUpdateResult {
+    pub updated: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BurndownPoint {
+    pub day: i64,
+    pub remaining_issues: i64,
+    pub remaining_points: i64,
+    pub ideal_issues: f64,
+    pub ideal_points: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SprintBurndown {
+    pub sprint_id: String,
+    pub sprint_name: String,
+    pub total_issues: i64,
+    pub completed_issues: i64,
+    pub total_points: i64,
+    pub completed_points: i64,
+    pub points: Vec<BurndownPoint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportSummary {
+    pub projects: usize,
+    pub sprints: usize,
+    pub issues: usize,
+    pub dod_items: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
