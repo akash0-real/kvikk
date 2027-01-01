@@ -230,6 +230,19 @@ fn tool_definitions(read_only: bool) -> Vec<Value> {
                     "required": ["title"]
                 }
             }),
+            json!({
+                "name": "add_comment",
+                "description": "Post a progress update, PR link, or blocker note onto a ticket.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "body": { "type": "string" },
+                        "agent": { "type": "string" }
+                    },
+                    "required": ["key", "body"]
+                }
+            }),
         ]);
     }
 
@@ -292,7 +305,11 @@ async fn call_tool(
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(digest).unwrap_or_default())
         }
-        "claim_ticket" | "verify_dod_item" | "update_ticket_status" | "create_triage_item"
+        "claim_ticket"
+        | "verify_dod_item"
+        | "update_ticket_status"
+        | "create_triage_item"
+        | "add_comment"
             if read_only =>
         {
             Err("MCP server is running in --read-only mode".into())
@@ -355,6 +372,7 @@ async fn call_tool(
                         status: Some(status),
                         priority: None,
                         sprint_id: None,
+                        tags: None,
                         assignee_dev: None,
                         assignee_reviewer: None,
                         assignee_qa: None,
@@ -388,11 +406,13 @@ async fn call_tool(
             let detail = store
                 .create_issue(CreateIssueInput {
                     project_id: project_id.to_string(),
+                    parent_id: None,
                     sprint_id: None,
                     status: Some(IssueStatus::Triage),
                     priority,
                     title: title.to_string(),
                     description: description.to_string(),
+                    tags: vec![],
                     dod_labels: vec![],
                     assignee_dev: None,
                     assignee_reviewer: None,
@@ -402,6 +422,25 @@ async fn call_tool(
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(detail).unwrap_or_default())
+        }
+        "add_comment" => {
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or("missing key")?;
+            let body = args
+                .get("body")
+                .and_then(Value::as_str)
+                .ok_or("missing body")?;
+            let agent = args
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp-agent");
+            let comment = store
+                .add_comment(key, agent, body)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(comment).unwrap_or_default())
         }
         _ => Err(format!("unknown tool: {name}")),
     }

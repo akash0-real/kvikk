@@ -306,13 +306,15 @@ impl KvikkStore {
         backlog_only: bool,
     ) -> Result<Vec<Issue>> {
         let mut sql = String::from(
-            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
-                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
-                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status != 'declined') AS subtask_total, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status = 'done') AS subtask_done \
              FROM issues i WHERE i.project_id = ?",
         );
 
@@ -342,13 +344,15 @@ impl KvikkStore {
 
     pub async fn get_issue_by_key_or_id(&self, key_or_id: &str) -> Result<IssueDetail> {
         let row = sqlx::query(
-            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
-                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
-                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status != 'declined') AS subtask_total, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status = 'done') AS subtask_done \
              FROM issues i WHERE i.id = ? OR UPPER(i.key) = UPPER(?)",
         )
         .bind(key_or_id)
@@ -362,6 +366,30 @@ impl KvikkStore {
         let dod_rows = sqlx::query(
             "SELECT id, issue_id, label, checked, proof, position, created_at \
              FROM dod_items WHERE issue_id = ? ORDER BY position ASC, created_at ASC",
+        )
+        .bind(&issue.id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let subtask_rows = sqlx::query(
+            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
+                    i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
+                    i.story_points, i.poker_revealed, \
+                    i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done, \
+                    0 AS subtask_total, 0 AS subtask_done \
+             FROM issues i WHERE i.parent_id = ? AND i.status != 'declined' \
+             ORDER BY i.created_at ASC",
+        )
+        .bind(&issue.id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let comment_rows = sqlx::query(
+            "SELECT id, issue_id, author, body, created_at \
+             FROM issue_comments WHERE issue_id = ? ORDER BY created_at ASC",
         )
         .bind(&issue.id)
         .fetch_all(&self.reader)
@@ -386,6 +414,17 @@ impl KvikkStore {
         Ok(IssueDetail {
             issue,
             dod_items: dod_rows.into_iter().map(row_to_dod).collect(),
+            subtasks: subtask_rows.into_iter().map(row_to_issue).collect(),
+            comments: comment_rows
+                .into_iter()
+                .map(|r| IssueComment {
+                    id: r.get("id"),
+                    issue_id: r.get("issue_id"),
+                    author: r.get("author"),
+                    body: r.get("body"),
+                    created_at: r.get("created_at"),
+                })
+                .collect(),
             poker_votes: poker_rows
                 .into_iter()
                 .map(|r| PokerVote {
@@ -450,23 +489,27 @@ impl KvikkStore {
         let new_rank = rank::between(last_rank.as_deref(), None);
         let issue_id = Uuid::new_v4().to_string();
         let issue_key = format!("{proj_key}-{next_seq}");
+        let tags_json =
+            serde_json::to_string(&clean_tags(input.tags)).unwrap_or_else(|_| "[]".into());
 
         sqlx::query(
             "INSERT INTO issues \
-             (id, project_id, key, sprint_id, status, priority, rank, title, description, \
-              assignee_dev, assignee_reviewer, assignee_qa, \
+             (id, project_id, key, parent_id, sprint_id, status, priority, rank, title, description, \
+              tags, assignee_dev, assignee_reviewer, assignee_qa, \
               carried_count, added_mid_sprint, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
         )
         .bind(&issue_id)
         .bind(&input.project_id)
         .bind(&issue_key)
+        .bind(&input.parent_id)
         .bind(&input.sprint_id)
         .bind(status.as_str())
         .bind(priority.as_str())
         .bind(&new_rank)
         .bind(&title)
         .bind(input.description.trim())
+        .bind(&tags_json)
         .bind(clean_opt(input.assignee_dev))
         .bind(clean_opt(input.assignee_reviewer))
         .bind(clean_opt(input.assignee_qa))
@@ -520,7 +563,7 @@ impl KvikkStore {
         let now = now_ms();
 
         let existing = sqlx::query(
-            "SELECT id, project_id, status, priority, sprint_id, title, description, \
+            "SELECT id, project_id, status, priority, sprint_id, title, description, tags, \
                     assignee_dev, assignee_reviewer, assignee_qa, story_points, updated_at \
              FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
         )
@@ -537,6 +580,7 @@ impl KvikkStore {
         let old_sprint_id: Option<String> = existing.get("sprint_id");
         let old_title: String = existing.get("title");
         let old_description: String = existing.get("description");
+        let old_tags: String = existing.get("tags");
         let old_dev: Option<String> = existing.get("assignee_dev");
         let old_reviewer: Option<String> = existing.get("assignee_reviewer");
         let old_qa: Option<String> = existing.get("assignee_qa");
@@ -575,6 +619,10 @@ impl KvikkStore {
             None => old_title,
         };
         let new_description = input.description.unwrap_or(old_description);
+        let new_tags = match input.tags {
+            Some(t) => serde_json::to_string(&clean_tags(t)).unwrap_or_else(|_| "[]".into()),
+            None => old_tags,
+        };
         let new_priority = input
             .priority
             .map(|p| p.as_str().to_string())
@@ -593,12 +641,13 @@ impl KvikkStore {
 
         sqlx::query(
             "UPDATE issues \
-             SET title = ?, description = ?, status = ?, priority = ?, sprint_id = ?, \
+             SET title = ?, description = ?, tags = ?, status = ?, priority = ?, sprint_id = ?, \
                  assignee_dev = ?, assignee_reviewer = ?, assignee_qa = ?, story_points = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(&new_title)
         .bind(&new_description)
+        .bind(&new_tags)
         .bind(&new_status)
         .bind(&new_priority)
         .bind(&new_sprint_id)
@@ -1038,13 +1087,15 @@ impl KvikkStore {
             .join(" ");
 
         let rows = sqlx::query(
-            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
-                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
-                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status != 'declined') AS subtask_total, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status = 'done') AS subtask_done \
              FROM issues i \
              WHERE i.project_id = ? AND i.status != 'declined' AND ( \
                  UPPER(i.key) LIKE UPPER(?) OR \
@@ -1096,13 +1147,15 @@ impl KvikkStore {
         .await?;
 
         let issue_rows = sqlx::query(
-            "SELECT i.id, i.project_id, i.key, i.sprint_id, i.status, i.priority, i.rank, \
-                    i.title, i.description, i.leased_by, i.lease_expires_at, \
+            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+                    i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
                     i.carried_count, i.added_mid_sprint, i.created_at, i.updated_at, \
                     (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id) AS dod_total, \
-                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done \
+                    (SELECT COUNT(*) FROM dod_items d WHERE d.issue_id = i.id AND d.checked = 1) AS dod_done, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status != 'declined') AS subtask_total, \
+                    (SELECT COUNT(*) FROM issues s WHERE s.parent_id = i.id AND s.status = 'done') AS subtask_done \
              FROM issues i ORDER BY i.created_at ASC",
         )
         .fetch_all(&self.reader)
@@ -1249,11 +1302,13 @@ impl KvikkStore {
         let created = self
             .create_issue(CreateIssueInput {
                 project_id,
+                parent_id: None,
                 sprint_id: None,
                 status: Some(IssueStatus::Todo),
                 priority: Some(IssuePriority::Medium),
                 title: body,
                 description: "Created from Sprint Retro action item.".into(),
+                tags: vec!["retro".into()],
                 dod_labels: vec![],
                 assignee_dev: None,
                 assignee_reviewer: None,
@@ -1848,10 +1903,100 @@ impl KvikkStore {
         tx.commit().await?;
         Ok(summary)
     }
+
+    pub async fn add_comment(
+        &self,
+        key_or_id: &str,
+        author: &str,
+        body: &str,
+    ) -> Result<IssueComment> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(KvikkError::Validation(
+                "comment body cannot be empty".into(),
+            ));
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "human" } else { author };
+
+        let row =
+            sqlx::query("SELECT id, project_id FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)")
+                .bind(key_or_id)
+                .bind(key_or_id)
+                .fetch_optional(&self.reader)
+                .await?
+                .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        let issue_id: String = row.get("id");
+        let project_id: String = row.get("project_id");
+        let now = now_ms();
+        let comment = IssueComment {
+            id: Uuid::new_v4().to_string(),
+            issue_id: issue_id.clone(),
+            author: author.to_string(),
+            body: body.to_string(),
+            created_at: now,
+        };
+
+        let mut tx = self.writer.begin().await?;
+        sqlx::query(
+            "INSERT INTO issue_comments (id, issue_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&comment.id)
+        .bind(&comment.issue_id)
+        .bind(&comment.author)
+        .bind(&comment.body)
+        .bind(comment.created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(&issue_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO issue_events (project_id, issue_id, actor, event_type, from_value, to_value, occurred_at) \
+             VALUES (?, ?, ?, 'commented', NULL, NULL, ?)",
+        )
+        .bind(&project_id)
+        .bind(&issue_id)
+        .bind(&comment.author)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(comment)
+    }
+
+    pub async fn delete_comment(&self, comment_id: &str) -> Result<()> {
+        let affected = sqlx::query("DELETE FROM issue_comments WHERE id = ?")
+            .bind(comment_id)
+            .execute(&self.writer)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(KvikkError::NotFound(format!("comment {comment_id}")));
+        }
+        Ok(())
+    }
 }
 
 fn clean_opt(val: Option<String>) -> Option<String> {
     val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn clean_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in tags {
+        let t = raw.trim().to_lowercase();
+        if !t.is_empty() && t.len() <= 24 && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
@@ -1867,6 +2012,8 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
         .collect();
 
     for (col, def) in [
+        ("parent_id", "TEXT REFERENCES issues(id) ON DELETE CASCADE"),
+        ("tags", "TEXT NOT NULL DEFAULT '[]'"),
         ("assignee_dev", "TEXT"),
         ("assignee_reviewer", "TEXT"),
         ("assignee_qa", "TEXT"),
@@ -1897,7 +2044,15 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
             points INTEGER NOT NULL, \
             created_at INTEGER NOT NULL, \
             PRIMARY KEY (issue_id, voter) \
-        );",
+        ); \
+        CREATE TABLE IF NOT EXISTS issue_comments ( \
+            id TEXT PRIMARY KEY NOT NULL, \
+            issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE, \
+            author TEXT NOT NULL, \
+            body TEXT NOT NULL, \
+            created_at INTEGER NOT NULL \
+        ); \
+        CREATE INDEX IF NOT EXISTS idx_comments_issue ON issue_comments(issue_id, created_at);",
     )
     .execute(pool)
     .await?;
@@ -1924,16 +2079,20 @@ fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
     let priority_str: String = r.get("priority");
     let added_mid: i64 = r.get("added_mid_sprint");
     let poker_rev: i64 = r.get("poker_revealed");
+    let tags_raw: String = r.get("tags");
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
     Issue {
         id: r.get("id"),
         project_id: r.get("project_id"),
         key: r.get("key"),
+        parent_id: r.get("parent_id"),
         sprint_id: r.get("sprint_id"),
         status: IssueStatus::parse(&status_str).unwrap_or(IssueStatus::Todo),
         priority: IssuePriority::parse(&priority_str).unwrap_or(IssuePriority::Medium),
         rank: r.get("rank"),
         title: r.get("title"),
         description: r.get("description"),
+        tags,
         leased_by: r.get("leased_by"),
         lease_expires_at: r.get("lease_expires_at"),
         assignee_dev: r.get("assignee_dev"),
@@ -1947,6 +2106,8 @@ fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
         updated_at: r.get("updated_at"),
         dod_total: r.get("dod_total"),
         dod_done: r.get("dod_done"),
+        subtask_total: r.get("subtask_total"),
+        subtask_done: r.get("subtask_done"),
     }
 }
 
@@ -2002,11 +2163,13 @@ mod tests {
         let created = store
             .create_issue(CreateIssueInput {
                 project_id: proj.id.clone(),
+                parent_id: None,
                 sprint_id: None,
                 status: Some(IssueStatus::Todo),
                 priority: Some(IssuePriority::High),
                 title: "Build SQLite WAL store".into(),
                 description: "Single writer + readers".into(),
+                tags: vec!["backend".into(), "sqlite".into()],
                 dod_labels: vec!["Unit tests pass".into()],
                 assignee_dev: Some("akash".into()),
                 assignee_reviewer: Some("sam".into()),
@@ -2060,6 +2223,7 @@ mod tests {
                     status: Some(IssueStatus::Done),
                     priority: None,
                     sprint_id: None,
+                    tags: None,
                     assignee_dev: None,
                     assignee_reviewer: None,
                     assignee_qa: None,
@@ -2152,5 +2316,40 @@ mod tests {
         let imported = fresh_store.import_workspace(exported).await.unwrap();
         assert_eq!(imported.projects, 1);
         assert_eq!(imported.issues, 2);
+
+        // Subtask + Comment round-trip.
+        let sub = store
+            .create_issue(CreateIssueInput {
+                project_id: proj.id.clone(),
+                parent_id: Some(created.issue.id.clone()),
+                sprint_id: None,
+                status: Some(IssueStatus::Todo),
+                priority: Some(IssuePriority::Medium),
+                title: "Add WAL checkpoint test".into(),
+                description: "".into(),
+                tags: vec![],
+                dod_labels: vec![],
+                assignee_dev: None,
+                assignee_reviewer: None,
+                assignee_qa: None,
+                actor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            sub.issue.parent_id.as_deref(),
+            Some(created.issue.id.as_str())
+        );
+
+        let comment = store
+            .add_comment("KVK-1", "akash", "Ready for final review")
+            .await
+            .unwrap();
+        assert_eq!(comment.author, "akash");
+
+        let refreshed = store.get_issue_by_key_or_id("KVK-1").await.unwrap();
+        assert_eq!(refreshed.subtasks.len(), 1);
+        assert_eq!(refreshed.comments.len(), 1);
+        assert_eq!(refreshed.issue.subtask_total, 1);
     }
 }

@@ -61,6 +61,10 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [searchText, setSearchText] = useState('');
+  const [filterPriority, setFilterPriority] = useState<string>('');
+  const [filterTag, setFilterTag] = useState<string>('');
+  const [filterOwner, setFilterOwner] = useState<string>('');
+  const [loginToken, setLoginToken] = useState('');
   const [triageCursor, setTriageCursor] = useState(0);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -87,9 +91,33 @@ export function App() {
     }, 3200);
   }, []);
 
+  const authQuery = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: api.authStatus,
+    retry: false,
+  });
+
+  const loginMut = useMutation({
+    mutationFn: () => api.authLogin(loginToken),
+    onSuccess: () => {
+      setLoginToken('');
+      qc.invalidateQueries({ queryKey: ['auth-status'] });
+      qc.invalidateQueries({ queryKey: ['projects'] });
+    },
+    onError: (err: Error) => notify(err.message),
+  });
+
+  const logoutMut = useMutation({
+    mutationFn: api.authLogout,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['auth-status'] }),
+  });
+
+  const isAuthed = authQuery.data?.authenticated ?? true;
+
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
+    enabled: isAuthed,
   });
 
   const projectId =
@@ -155,21 +183,60 @@ export function App() {
   });
 
   const allIssues = issuesQuery.data ?? [];
+  const availableTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const i of allIssues) {
+      for (const t of i.tags) set.add(t);
+    }
+    return [...set].sort();
+  }, [allIssues]);
+
+  const matchesFilters = useCallback(
+    (i: (typeof allIssues)[number]) => {
+      if (filterPriority && i.priority !== filterPriority) return false;
+      if (filterTag && !i.tags.includes(filterTag)) return false;
+      if (filterOwner) {
+        const needle = filterOwner.toLowerCase();
+        const owners = [
+          i.assignee_dev,
+          i.assignee_reviewer,
+          i.assignee_qa,
+          i.leased_by,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!owners.includes(needle)) return false;
+      }
+      return true;
+    },
+    [filterOwner, filterPriority, filterTag],
+  );
+
   const triageIssues = useMemo(
-    () => allIssues.filter((i) => i.status === 'triage'),
+    () => allIssues.filter((i) => i.status === 'triage' && !i.parent_id),
     [allIssues],
   );
   const backlogIssues = useMemo(
-    () => allIssues.filter((i) => i.status !== 'triage' && !i.sprint_id),
-    [allIssues],
+    () =>
+      allIssues.filter(
+        (i) =>
+          i.status !== 'triage' &&
+          !i.sprint_id &&
+          !i.parent_id &&
+          matchesFilters(i),
+      ),
+    [allIssues, matchesFilters],
   );
   const boardIssues = useMemo(() => {
-    const nonTriage = allIssues.filter((i) => i.status !== 'triage');
+    const nonTriage = allIssues.filter(
+      (i) => i.status !== 'triage' && !i.parent_id && matchesFilters(i),
+    );
     if (activeSprint) {
       return nonTriage.filter((i) => i.sprint_id === activeSprint.id);
     }
     return nonTriage;
-  }, [allIssues, activeSprint]);
+  }, [allIssues, activeSprint, matchesFilters]);
 
   const createIssueMut = useMutation({
     mutationFn: api.createIssue,
@@ -383,6 +450,49 @@ export function App() {
     });
   };
 
+  if (authQuery.data?.auth_enabled && !authQuery.data.authenticated) {
+    return (
+      <div className="login-shell">
+        <form
+          className="login-box"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (loginToken.trim()) loginMut.mutate();
+          }}
+        >
+          <div className="login-head">
+            <img src="/icon.svg" alt="" className="brand-mark" />
+            <h1>Kvikk</h1>
+          </div>
+          <div className="field">
+            <label htmlFor="kvikk-token">Workspace access token</label>
+            <input
+              id="kvikk-token"
+              type="password"
+              autoFocus
+              required
+              value={loginToken}
+              onChange={(e) => setLoginToken(e.target.value)}
+              placeholder="Enter KVIKK_API_TOKEN"
+            />
+          </div>
+          <button
+            type="submit"
+            className="btn-primary"
+            disabled={loginMut.isPending}
+          >
+            Unlock workspace
+          </button>
+        </form>
+        {toast ? (
+          <div className="toast" role="status" aria-live="polite">
+            {toast}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -472,6 +582,15 @@ export function App() {
           >
             {scheme === 'dark' ? 'Light' : 'Dark'}
           </button>
+          {authQuery.data?.auth_enabled ? (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => logoutMut.mutate()}
+            >
+              Sign out
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn-primary"
@@ -538,6 +657,56 @@ export function App() {
           ) : null}
         </div>
       </div>
+
+      {(tab === 'board' || tab === 'backlog') ? (
+        <div className="filter-bar" aria-label="Filter tickets">
+          <select
+            aria-label="Filter by priority"
+            value={filterPriority}
+            onChange={(e) => setFilterPriority(e.target.value)}
+          >
+            <option value="">All priorities</option>
+            <option value="urgent">Urgent</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+
+          <select
+            aria-label="Filter by tag"
+            value={filterTag}
+            onChange={(e) => setFilterTag(e.target.value)}
+          >
+            <option value="">All tags</option>
+            {availableTags.map((t) => (
+              <option key={t} value={t}>
+                #{t}
+              </option>
+            ))}
+          </select>
+
+          <input
+            aria-label="Filter by owner or agent"
+            value={filterOwner}
+            onChange={(e) => setFilterOwner(e.target.value)}
+            placeholder="Filter owner / agent..."
+          />
+
+          {(filterPriority || filterTag || filterOwner) ? (
+            <button
+              type="button"
+              className="btn-text"
+              onClick={() => {
+                setFilterPriority('');
+                setFilterTag('');
+                setFilterOwner('');
+              }}
+            >
+              Clear filters
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <main className="workspace-main">
         {tab === 'board' ? (

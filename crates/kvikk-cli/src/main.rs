@@ -62,6 +62,23 @@ enum Commands {
         #[arg(long, default_value = "")]
         description: String,
     },
+    /// List active tickets in the default project
+    List {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Create a new ticket directly from the terminal
+    Create {
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "medium")]
+        priority: String,
+    },
+    /// Mark a ticket done
+    Done { key: String },
+    /// Create a consistent live SQLite WAL backup via VACUUM INTO
+    Backup { dest: PathBuf },
     /// Export the entire workspace losslessly as JSON
     Export,
     /// Import a previously exported JSON workspace snapshot
@@ -133,6 +150,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Triage { title, description } => {
             cli::cmd_triage(&store, &default_project.id, title, description).await?;
+        }
+        Commands::List { status } => {
+            cli::cmd_list(&store, &default_project.id, status.as_deref()).await?;
+        }
+        Commands::Create {
+            title,
+            description,
+            priority,
+        } => {
+            cli::cmd_create(&store, &default_project.id, title, description, &priority).await?;
+        }
+        Commands::Done { key } => {
+            cli::cmd_done(&store, &key).await?;
+        }
+        Commands::Backup { dest } => {
+            store.backup_to(&dest).await?;
+            println!("Backed up SQLite WAL database to {}", dest.display());
         }
         Commands::Export => {
             let dump = store.export_workspace().await?;

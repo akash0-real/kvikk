@@ -1,4 +1,4 @@
-use kvikk_core::{CreateIssueInput, IssueStatus, KvikkStore};
+use kvikk_core::{CreateIssueInput, IssuePriority, IssueStatus, KvikkStore, UpdateIssueInput};
 
 pub async fn cmd_next(
     store: &KvikkStore,
@@ -59,11 +59,13 @@ pub async fn cmd_triage(
     let detail = store
         .create_issue(CreateIssueInput {
             project_id: project_id.to_string(),
+            parent_id: None,
             sprint_id: None,
             status: Some(IssueStatus::Triage),
             priority: None,
             title,
             description,
+            tags: vec![],
             dod_labels: vec![],
             assignee_dev: None,
             assignee_reviewer: None,
@@ -72,6 +74,82 @@ pub async fn cmd_triage(
         })
         .await?;
     println!("Filed {} in Triage Inbox", detail.issue.key);
+    Ok(())
+}
+
+pub async fn cmd_list(
+    store: &KvikkStore,
+    project_id: &str,
+    status: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let parsed = status.and_then(IssueStatus::parse);
+    let items = store.list_issues(project_id, parsed, None, false).await?;
+    if items.is_empty() {
+        println!("No tickets found.");
+        return Ok(());
+    }
+    for i in items {
+        println!(
+            "{:<8} [{:<11}] [{:<6}] {}",
+            i.key,
+            i.status.as_str(),
+            i.priority.as_str(),
+            i.title
+        );
+    }
+    Ok(())
+}
+
+pub async fn cmd_create(
+    store: &KvikkStore,
+    project_id: &str,
+    title: String,
+    description: String,
+    priority: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let detail = store
+        .create_issue(CreateIssueInput {
+            project_id: project_id.to_string(),
+            parent_id: None,
+            sprint_id: None,
+            status: Some(IssueStatus::Todo),
+            priority: IssuePriority::parse(priority),
+            title,
+            description,
+            tags: vec![],
+            dod_labels: vec![],
+            assignee_dev: None,
+            assignee_reviewer: None,
+            assignee_qa: None,
+            actor: Some("cli".to_string()),
+        })
+        .await?;
+    println!("Created {} — {}", detail.issue.key, detail.issue.title);
+    Ok(())
+}
+
+pub async fn cmd_done(store: &KvikkStore, key: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let detail = store
+        .update_issue(
+            key,
+            UpdateIssueInput {
+                title: None,
+                description: None,
+                status: Some(IssueStatus::Done),
+                priority: None,
+                sprint_id: None,
+                tags: None,
+                assignee_dev: None,
+                assignee_reviewer: None,
+                assignee_qa: None,
+                story_points: None,
+                expected_updated_at: None,
+                actor: Some("cli".into()),
+            },
+            false,
+        )
+        .await?;
+    println!("Marked {} done", detail.issue.key);
     Ok(())
 }
 
