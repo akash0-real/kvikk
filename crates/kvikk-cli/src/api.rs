@@ -2,8 +2,9 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -34,6 +35,7 @@ struct WebAssets;
 struct AppState {
     store: KvikkStore,
     tx: broadcast::Sender<String>,
+    api_token: Option<String>,
 }
 
 impl AppState {
@@ -123,12 +125,30 @@ struct PokerStateBody {
     apply_points: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct AddCommentBody {
+    author: Option<String>,
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    token: String,
+}
+
 pub fn router(store: KvikkStore) -> Router {
     let (tx, _) = broadcast::channel(64);
-    let state = AppState { store, tx };
+    let api_token = std::env::var("KVIKK_API_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let state = AppState {
+        store,
+        tx,
+        api_token,
+    };
 
-    let api = Router::new()
-        .route("/health", get(health))
+    let protected_api = Router::new()
         .route("/events", get(sse_events))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{project_id}/sprints", get(list_sprints))
@@ -145,6 +165,8 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/issues/{key_or_id}/claim", post(claim_issue))
         .route("/issues/{key_or_id}/release", post(release_issue))
         .route("/issues/{key_or_id}/dod", post(add_dod))
+        .route("/issues/{key_or_id}/comments", post(add_comment))
+        .route("/comments/{comment_id}", delete(delete_comment))
         .route("/issues/{key_or_id}/poker/vote", post(cast_poker_vote))
         .route("/issues/{key_or_id}/poker/state", post(set_poker_state))
         .route("/dod/{dod_id}", patch(toggle_dod).delete(delete_dod))
@@ -152,19 +174,136 @@ pub fn router(store: KvikkStore) -> Router {
         .route("/retro/{retro_id}", delete(delete_retro))
         .route("/retro/{retro_id}/vote", post(vote_retro))
         .route("/retro/{retro_id}/convert", post(convert_retro))
-        .route("/webhooks/github", post(github_webhook))
         .route("/export", get(export_workspace))
-        .route("/import", post(import_workspace));
+        .route("/import", post(import_workspace))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
-    // shortcut: permissive CORS for local Vite dev proxy; restrict origin when adding OIDC auth.
-    Router::new()
-        .nest("/api", api)
+    let public_api = Router::new()
+        .route("/health", get(health))
+        .route("/auth/status", get(auth_status))
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
+        .route("/webhooks/github", post(github_webhook));
+
+    let mcp_routes = Router::new()
         .route("/mcp", post(mcp_http_rw))
         .route("/mcp/readonly", post(mcp_http_ro))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    // shortcut: permissive CORS for local Vite dev proxy; restrict origin when deploying publicly.
+    Router::new()
+        .nest("/api", public_api.merge(protected_api))
+        .merge(mcp_routes)
         .fallback(serve_spa)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+fn session_cookie_value(token: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("hmac accepts any key");
+    mac.update(b"kvikk-session-v1");
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn is_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth.strip_prefix("Bearer ")
+        && bearer == expected_token
+    {
+        return true;
+    }
+
+    let expected_sig = session_cookie_value(expected_token);
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            if let Some(val) = part.trim().strip_prefix("kvikk_session=")
+                && val == expected_sig
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(ref token) = state.api_token
+        && !is_authorized(req.headers(), token)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "authentication required" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    match &state.api_token {
+        None => Json(json!({ "auth_enabled": false, "authenticated": true })),
+        Some(token) => Json(json!({
+            "auth_enabled": true,
+            "authenticated": is_authorized(&headers, token)
+        })),
+    }
+}
+
+async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
+    let Some(ref expected) = state.api_token else {
+        return Json(json!({ "authenticated": true })).into_response();
+    };
+    if body.token != *expected {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid access token" })),
+        )
+            .into_response();
+    }
+    let sig = session_cookie_value(expected);
+    let cookie = format!("kvikk_session={sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
+    (
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "authenticated": true })),
+    )
+        .into_response()
+}
+
+async fn auth_logout() -> Response {
+    (
+        [(
+            header::SET_COOKIE,
+            "kvikk_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+        )],
+        Json(json!({ "authenticated": false })),
+    )
+        .into_response()
+}
+
+async fn add_comment(
+    State(state): State<AppState>,
+    Path(key_or_id): Path<String>,
+    Json(body): Json<AddCommentBody>,
+) -> ApiResult<kvikk_core::IssueComment> {
+    let author = body.author.as_deref().unwrap_or("human");
+    let comment = state
+        .store
+        .add_comment(&key_or_id, author, &body.body)
+        .await?;
+    state.notify("comment_added");
+    Ok(Json(comment))
+}
+
+async fn delete_comment(
+    State(state): State<AppState>,
+    Path(comment_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    state.store.delete_comment(&comment_id).await?;
+    state.notify("comment_deleted");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn serve(store: KvikkStore, host: &str, port: u16) -> Result<(), std::io::Error> {
@@ -598,6 +737,7 @@ async fn github_webhook(
                     status: Some(next_status),
                     priority: None,
                     sprint_id: None,
+                    tags: None,
                     assignee_dev: None,
                     assignee_reviewer: None,
                     assignee_qa: None,
