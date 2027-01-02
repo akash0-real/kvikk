@@ -7,6 +7,7 @@ import {
   type Sprint,
 } from '../api';
 import { ModalDialog } from './ModalDialog';
+import { MarkdownPreview } from './MarkdownPreview';
 
 interface IssueDetailModalProps {
   issueKey: string | null;
@@ -38,6 +39,8 @@ export function IssueDetailModal({
   const [draftDev, setDraftDev] = useState<string | null>(null);
   const [draftReviewer, setDraftReviewer] = useState<string | null>(null);
   const [draftQa, setDraftQa] = useState<string | null>(null);
+  const [descMode, setDescMode] = useState<'write' | 'preview'>('write');
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ['issue', issueKey],
@@ -152,6 +155,21 @@ export function IssueDetailModal({
     onSuccess: () => invalidateAll(),
   });
 
+  const deleteIssueMut = useMutation({
+    mutationFn: () => api.deleteIssue(issueKey!),
+    onSuccess: () => {
+      const deletedKey = issueKey;
+      qc.invalidateQueries({ queryKey: ['issues'] });
+      qc.invalidateQueries({ queryKey: ['health'] });
+      qc.invalidateQueries({ queryKey: ['burndown'] });
+      qc.invalidateQueries({ queryKey: ['retro'] });
+      setConfirmDelete(false);
+      onClose();
+      if (deletedKey) onNotify(`Deleted ${deletedKey}`);
+    },
+    onError: (err: Error) => onNotify(err.message),
+  });
+
   const handleSaveText = (e: FormEvent) => {
     e.preventDefault();
     if (!detail) return;
@@ -195,8 +213,46 @@ export function IssueDetailModal({
         setDraftDev(null);
         setDraftReviewer(null);
         setDraftQa(null);
+        setDescMode('write');
+        setConfirmDelete(false);
         onClose();
       }}
+      footer={
+        detail ? (
+          <div className="dialog-foot-spread">
+            {confirmDelete ? (
+              <div className="delete-confirm">
+                <span className="delete-confirm-text">
+                  Delete {detail.issue.key} permanently?
+                </span>
+                <button
+                  type="button"
+                  className="btn-danger"
+                  disabled={deleteIssueMut.isPending}
+                  onClick={() => deleteIssueMut.mutate()}
+                >
+                  Confirm delete
+                </button>
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn-text btn-danger-text"
+                onClick={() => setConfirmDelete(true)}
+              >
+                Delete ticket
+              </button>
+            )}
+          </div>
+        ) : undefined
+      }
     >
       {detailQuery.isLoading || !detail ? (
         <p className="empty-state">Loading ticket details...</p>
@@ -311,13 +367,37 @@ export function IssueDetailModal({
               placeholder="backend, bug, perf"
             />
 
-            <label htmlFor="detail-desc">Description (Markdown)</label>
-            <textarea
-              id="detail-desc"
-              value={draftDesc ?? detail.issue.description}
-              onChange={(e) => setDraftDesc(e.target.value)}
-              placeholder="Write acceptance criteria or notes..."
-            />
+            <div className="desc-header">
+              <label htmlFor="detail-desc">Description (Markdown)</label>
+              <div className="mode-toggle" role="tablist" aria-label="Description mode">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={descMode === 'write'}
+                  onClick={() => setDescMode('write')}
+                >
+                  Write
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={descMode === 'preview'}
+                  onClick={() => setDescMode('preview')}
+                >
+                  Preview
+                </button>
+              </div>
+            </div>
+            {descMode === 'write' ? (
+              <textarea
+                id="detail-desc"
+                value={draftDesc ?? detail.issue.description}
+                onChange={(e) => setDraftDesc(e.target.value)}
+                placeholder="Write acceptance criteria or notes..."
+              />
+            ) : (
+              <MarkdownPreview source={draftDesc ?? detail.issue.description} />
+            )}
 
             {(draftTitle !== null ||
               draftDesc !== null ||

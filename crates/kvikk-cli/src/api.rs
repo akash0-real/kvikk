@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -13,7 +13,7 @@ use hmac::{Hmac, Mac};
 use kvikk_core::{
     BulkUpdateIssuesInput, CreateIssueInput, CreateProjectInput, CreateRetroInput,
     CreateSprintInput, IssueStatus, KvikkError, KvikkStore, MoveIssueInput, UpdateIssueInput,
-    WorkspaceExport,
+    UpdateProjectInput, UpdateSprintInput, WorkspaceExport,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -138,23 +138,37 @@ struct LoginBody {
 }
 
 pub fn router(store: KvikkStore) -> Router {
+    router_with_auth(store, AuthConfig::from_env())
+}
+
+fn router_with_auth(store: KvikkStore, auth: AuthConfig) -> Router {
     let (tx, _) = broadcast::channel(64);
-    let auth = AuthConfig::from_env();
     let state = AppState { store, tx, auth };
 
     let protected_api = Router::new()
         .route("/events", get(sse_events))
         .route("/projects", get(list_projects).post(create_project))
+        .route(
+            "/projects/{project_id}",
+            patch(update_project).delete(delete_project),
+        )
         .route("/projects/{project_id}/sprints", get(list_sprints))
         .route("/projects/{project_id}/health", get(project_health))
         .route("/projects/{project_id}/standup", get(project_standup))
         .route("/sprints", post(create_sprint))
+        .route(
+            "/sprints/{sprint_id}",
+            patch(update_sprint).delete(delete_sprint),
+        )
         .route("/sprints/{sprint_id}/start", post(start_sprint))
         .route("/sprints/{sprint_id}/complete", post(complete_sprint))
         .route("/sprints/{sprint_id}/burndown", get(sprint_burndown))
         .route("/issues", get(list_issues).post(create_issue))
         .route("/issues/bulk", post(bulk_update_issues))
-        .route("/issues/{key_or_id}", get(get_issue).patch(update_issue))
+        .route(
+            "/issues/{key_or_id}",
+            get(get_issue).patch(update_issue).delete(delete_issue),
+        )
         .route("/issues/{key_or_id}/move", post(move_issue))
         .route("/issues/{key_or_id}/claim", post(claim_issue))
         .route("/issues/{key_or_id}/release", post(release_issue))
@@ -193,9 +207,25 @@ pub fn router(store: KvikkStore) -> Router {
         .nest("/api", public_api.merge(protected_api))
         .merge(mcp_routes)
         .fallback(serve_spa)
+        .layer(middleware::from_fn(security_headers))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    res
 }
 
 fn session_cookie_value(token: &str) -> String {
@@ -271,7 +301,7 @@ async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginBody>) 
             .into_response();
     }
     let sig = session_cookie_value(expected);
-    let cookie = format!("kvikk_session={sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
+    let cookie = state.auth.cookie_header("kvikk_session", &sig, 604800);
     (
         [(header::SET_COOKIE, cookie)],
         Json(json!({ "authenticated": true })),
@@ -287,11 +317,11 @@ async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Respo
         [
             (
                 header::SET_COOKIE,
-                "kvikk_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+                state.auth.cookie_header("kvikk_session", "", 0),
             ),
             (
                 header::SET_COOKIE,
-                "kvikk_uid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+                state.auth.cookie_header("kvikk_uid", "", 0),
             ),
         ],
         Json(json!({ "authenticated": false })),
@@ -308,8 +338,9 @@ async fn auth_github_start(State(state): State<AppState>) -> Response {
     let url = format!(
         "https://github.com/login/oauth/authorize?client_id={client_id}&redirect_uri={redirect_uri}&scope=read:user%20user:email&state={oauth_state}"
     );
-    let cookie =
-        format!("kvikk_oauth_state={oauth_state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600");
+    let cookie = state
+        .auth
+        .cookie_header("kvikk_oauth_state", &oauth_state, 600);
     ([(header::SET_COOKIE, cookie)], Redirect::temporary(&url)).into_response()
 }
 
@@ -330,10 +361,8 @@ async fn auth_github_callback(
                 .await
             {
                 Ok((_, sid)) => {
-                    let uid_cookie =
-                        format!("kvikk_uid={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
-                    let clear_state =
-                        "kvikk_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".to_string();
+                    let uid_cookie = state.auth.cookie_header("kvikk_uid", &sid, 604800);
+                    let clear_state = state.auth.cookie_header("kvikk_oauth_state", "", 0);
                     (
                         [
                             (header::SET_COOKIE, uid_cookie),
@@ -365,8 +394,9 @@ async fn auth_oidc_start(State(state): State<AppState>) -> Response {
         "{}?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=openid%20profile%20email&state={oauth_state}",
         disc.authorization_endpoint
     );
-    let cookie =
-        format!("kvikk_oauth_state={oauth_state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600");
+    let cookie = state
+        .auth
+        .cookie_header("kvikk_oauth_state", &oauth_state, 600);
     ([(header::SET_COOKIE, cookie)], Redirect::temporary(&url)).into_response()
 }
 
@@ -387,10 +417,8 @@ async fn auth_oidc_callback(
                 .await
             {
                 Ok((_, sid)) => {
-                    let uid_cookie =
-                        format!("kvikk_uid={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
-                    let clear_state =
-                        "kvikk_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".to_string();
+                    let uid_cookie = state.auth.cookie_header("kvikk_uid", &sid, 604800);
+                    let clear_state = state.auth.cookie_header("kvikk_oauth_state", "", 0);
                     (
                         [
                             (header::SET_COOKIE, uid_cookie),
@@ -494,6 +522,25 @@ async fn create_project(
     Ok(Json(proj))
 }
 
+async fn update_project(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(input): Json<UpdateProjectInput>,
+) -> ApiResult<kvikk_core::Project> {
+    let proj = state.store.update_project(&project_id, input).await?;
+    state.notify("project_updated");
+    Ok(Json(proj))
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    state.store.delete_project(&project_id).await?;
+    state.notify("project_deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_sprints(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -508,6 +555,25 @@ async fn create_sprint(
     let sprint = state.store.create_sprint(input).await?;
     state.notify("sprint_created");
     Ok(Json(sprint))
+}
+
+async fn update_sprint(
+    State(state): State<AppState>,
+    Path(sprint_id): Path<String>,
+    Json(input): Json<UpdateSprintInput>,
+) -> ApiResult<kvikk_core::Sprint> {
+    let sprint = state.store.update_sprint(&sprint_id, input).await?;
+    state.notify("sprint_updated");
+    Ok(Json(sprint))
+}
+
+async fn delete_sprint(
+    State(state): State<AppState>,
+    Path(sprint_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    state.store.delete_sprint(&sprint_id).await?;
+    state.notify("sprint_deleted");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn start_sprint(
@@ -586,6 +652,15 @@ async fn update_issue(
     let detail = state.store.update_issue(&key_or_id, input, false).await?;
     state.notify("issue_updated");
     Ok(Json(detail))
+}
+
+async fn delete_issue(
+    State(state): State<AppState>,
+    Path(key_or_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    state.store.delete_issue(&key_or_id).await?;
+    state.notify("issue_deleted");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn move_issue(
@@ -789,9 +864,7 @@ async fn github_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Value> {
-    if let Ok(secret) = std::env::var("KVIKK_GITHUB_WEBHOOK_SECRET")
-        && !secret.is_empty()
-    {
+    if let Some(ref secret) = state.auth.github_webhook_secret {
         let sig_hdr = headers
             .get("x-hub-signature-256")
             .and_then(|v| v.to_str().ok())
@@ -933,11 +1006,385 @@ async fn serve_spa(uri: Uri) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_issue_keys;
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    async fn json_body(res: Response) -> Value {
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn json_req(method: Method, uri: &str, body: Value) -> Request {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
 
     #[test]
     fn extracts_deduplicated_issue_keys_from_pr_text() {
         let keys = extract_issue_keys("feat/kvk-12-wal: Closes KVK-12 and fixes API-4");
         assert_eq!(keys, vec!["KVK-12", "API-4"]);
+    }
+
+    #[tokio::test]
+    async fn health_and_security_headers() {
+        let store = KvikkStore::open_in_memory().await.unwrap();
+        let app = router_with_auth(store, AuthConfig::default());
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(
+            res.headers().get(header::REFERRER_POLICY).unwrap(),
+            "same-origin"
+        );
+        let body = json_body(res).await;
+        assert_eq!(body["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn project_sprint_issue_crud_and_delete() {
+        let store = KvikkStore::open_in_memory().await.unwrap();
+        let app = router_with_auth(store, AuthConfig::default());
+
+        // Create two projects.
+        let p1 = json_body(
+            app.clone()
+                .oneshot(json_req(
+                    Method::POST,
+                    "/api/projects",
+                    json!({ "key": "CORE", "name": "Core" }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let p1_id = p1["id"].as_str().unwrap().to_string();
+
+        let p2 = json_body(
+            app.clone()
+                .oneshot(json_req(
+                    Method::POST,
+                    "/api/projects",
+                    json!({ "key": "WEB", "name": "Web" }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let p2_id = p2["id"].as_str().unwrap().to_string();
+
+        // Rename project.
+        let renamed = json_body(
+            app.clone()
+                .oneshot(json_req(
+                    Method::PATCH,
+                    &format!("/api/projects/{p1_id}"),
+                    json!({ "name": "Core Platform" }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(renamed["name"], "Core Platform");
+
+        // Create + rename sprint + attach issue + delete sprint (unassigns sprint_id).
+        let sprint = json_body(
+            app.clone()
+                .oneshot(json_req(
+                    Method::POST,
+                    "/api/sprints",
+                    json!({ "project_id": p1_id, "name": "Sprint 1", "goal": "Initial" }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let sprint_id = sprint["id"].as_str().unwrap().to_string();
+
+        let updated_sprint = json_body(
+            app.clone()
+                .oneshot(json_req(
+                    Method::PATCH,
+                    &format!("/api/sprints/{sprint_id}"),
+                    json!({ "name": "Sprint 1B", "goal": "Ship v1" }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(updated_sprint["name"], "Sprint 1B");
+        assert_eq!(updated_sprint["goal"], "Ship v1");
+
+        let issue = json_body(
+            app.clone()
+                .oneshot(json_req(
+                    Method::POST,
+                    "/api/issues",
+                    json!({
+                        "project_id": p1_id,
+                        "sprint_id": sprint_id,
+                        "title": "Launch checklist"
+                    }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let issue_key = issue["issue"]["key"].as_str().unwrap().to_string();
+        assert_eq!(issue["issue"]["sprint_id"], sprint_id);
+
+        let del_sprint = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/sprints/{sprint_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_sprint.status(), StatusCode::NO_CONTENT);
+
+        let fetched = json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/issues/{issue_key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(fetched["issue"]["sprint_id"].is_null());
+
+        // Delete issue and confirm 404 afterwards.
+        let del_issue = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/issues/{issue_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_issue.status(), StatusCode::NO_CONTENT);
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/issues/{issue_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Delete second project succeeds, deleting last remaining project returns 400.
+        let del_p2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/projects/{p2_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_p2.status(), StatusCode::NO_CONTENT);
+
+        let del_last = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/projects/{p1_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_last.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_and_secure_cookie() {
+        let store = KvikkStore::open_in_memory().await.unwrap();
+        let auth = AuthConfig {
+            api_token: Some("secret-token".into()),
+            public_url: "https://kvikk.example.com".into(),
+            ..Default::default()
+        };
+        let app = router_with_auth(store, auth);
+
+        // Unauthenticated request to protected route -> 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Bearer token -> 200.
+        let authed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+
+        // Login sets ; Secure cookie when public_url is https://.
+        let login = app
+            .oneshot(json_req(
+                Method::POST,
+                "/api/auth/login",
+                json!({ "token": "secret-token" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let set_cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn github_webhook_hmac_verification() {
+        let store = KvikkStore::open_in_memory().await.unwrap();
+        let proj = store.ensure_default_project().await.unwrap();
+        let created = store
+            .create_issue(CreateIssueInput {
+                project_id: proj.id,
+                parent_id: None,
+                sprint_id: None,
+                status: Some(IssueStatus::InProgress),
+                priority: None,
+                title: "Webhook test".into(),
+                description: String::new(),
+                tags: vec![],
+                dod_labels: vec![],
+                assignee_dev: None,
+                assignee_reviewer: None,
+                assignee_qa: None,
+                actor: None,
+            })
+            .await
+            .unwrap();
+
+        let secret = "whsec_test_123";
+        let auth = AuthConfig {
+            github_webhook_secret: Some(secret.into()),
+            ..Default::default()
+        };
+        let app = router_with_auth(store.clone(), auth);
+
+        let payload = json!({
+            "action": "opened",
+            "pull_request": {
+                "title": format!("Fix {}", created.issue.key),
+                "body": "",
+                "merged": false,
+                "head": { "ref": "feat/webhook" }
+            }
+        })
+        .to_string();
+
+        // Missing signature -> 403.
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/webhooks/github")
+                    .header("x-github-event", "pull_request")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+
+        // Wrong signature -> 403.
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/webhooks/github")
+                    .header("x-github-event", "pull_request")
+                    .header("x-hub-signature-256", "sha256=deadbeef")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+
+        // Valid HMAC-SHA256 signature -> 200 and transitions issue to in_review.
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(payload.as_bytes());
+        let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/webhooks/github")
+                    .header("x-github-event", "pull_request")
+                    .header("x-hub-signature-256", sig)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = json_body(ok).await;
+        assert_eq!(body["updated"], json!([created.issue.key]));
+
+        let updated = store
+            .get_issue_by_key_or_id(&created.issue.key)
+            .await
+            .unwrap();
+        assert_eq!(updated.issue.status, IssueStatus::InReview);
     }
 }

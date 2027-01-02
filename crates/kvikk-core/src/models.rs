@@ -205,6 +205,11 @@ pub struct CreateProjectInput {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct UpdateProjectInput {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CreateSprintInput {
     pub project_id: String,
     pub name: String,
@@ -212,6 +217,12 @@ pub struct CreateSprintInput {
     pub goal: String,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateSprintInput {
+    pub name: Option<String>,
+    pub goal: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
