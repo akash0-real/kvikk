@@ -11,6 +11,12 @@ use crate::models::*;
 use crate::rank;
 
 const DEFAULT_LEASE_MS: i64 = 30 * 60 * 1000;
+const RECREATE_EVENTS_NO_DELETE_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS trg_issue_events_no_delete \
+BEFORE DELETE ON issue_events \
+BEGIN \
+    SELECT RAISE(ABORT, 'issue_events is append-only'); \
+END;";
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -181,6 +187,77 @@ impl KvikkStore {
         Ok(project)
     }
 
+    pub async fn update_project(
+        &self,
+        project_id: &str,
+        input: UpdateProjectInput,
+    ) -> Result<Project> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(KvikkError::Validation("project name is required".into()));
+        }
+
+        let affected = sqlx::query("UPDATE projects SET name = ? WHERE id = ?")
+            .bind(&name)
+            .bind(project_id)
+            .execute(&self.writer)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(KvikkError::NotFound(format!("project {project_id}")));
+        }
+
+        let row =
+            sqlx::query("SELECT id, key, name, next_seq, created_at FROM projects WHERE id = ?")
+                .bind(project_id)
+                .fetch_one(&self.reader)
+                .await?;
+
+        Ok(Project {
+            id: row.get("id"),
+            key: row.get("key"),
+            name: row.get("name"),
+            next_seq: row.get("next_seq"),
+            created_at: row.get("created_at"),
+        })
+    }
+
+    pub async fn delete_project(&self, project_id: &str) -> Result<()> {
+        let mut tx = self.writer.begin().await?;
+
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Err(KvikkError::NotFound(format!("project {project_id}")));
+        }
+
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects")
+            .fetch_one(&mut *tx)
+            .await?;
+        if total <= 1 {
+            return Err(KvikkError::Validation(
+                "cannot delete the last remaining project".into(),
+            ));
+        }
+
+        // Allow ON DELETE CASCADE on issue_events within this atomic transaction.
+        sqlx::query("DROP TRIGGER IF EXISTS trg_issue_events_no_delete")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM projects WHERE id = ?")
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(RECREATE_EVENTS_NO_DELETE_TRIGGER)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_sprints(&self, project_id: &str) -> Result<Vec<Sprint>> {
         let rows = sqlx::query(
             "SELECT id, project_id, name, goal, status, start_date, end_date, created_at \
@@ -226,6 +303,56 @@ impl KvikkStore {
         .await?;
 
         Ok(sprint)
+    }
+
+    pub async fn update_sprint(&self, sprint_id: &str, input: UpdateSprintInput) -> Result<Sprint> {
+        let row = sqlx::query(
+            "SELECT id, project_id, name, goal, status, start_date, end_date, created_at \
+             FROM sprints WHERE id = ?",
+        )
+        .bind(sprint_id)
+        .fetch_optional(&self.reader)
+        .await?
+        .ok_or_else(|| KvikkError::NotFound(format!("sprint {sprint_id}")))?;
+
+        let mut sprint = row_to_sprint(row);
+        if let Some(name) = input.name {
+            let trimmed = name.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(KvikkError::Validation("sprint name cannot be empty".into()));
+            }
+            sprint.name = trimmed;
+        }
+        if let Some(goal) = input.goal {
+            sprint.goal = goal.trim().to_string();
+        }
+
+        sqlx::query("UPDATE sprints SET name = ?, goal = ? WHERE id = ?")
+            .bind(&sprint.name)
+            .bind(&sprint.goal)
+            .bind(&sprint.id)
+            .execute(&self.writer)
+            .await?;
+
+        Ok(sprint)
+    }
+
+    pub async fn delete_sprint(&self, sprint_id: &str) -> Result<()> {
+        let mut tx = self.writer.begin().await?;
+        sqlx::query("UPDATE issues SET sprint_id = NULL WHERE sprint_id = ?")
+            .bind(sprint_id)
+            .execute(&mut *tx)
+            .await?;
+        let affected = sqlx::query("DELETE FROM sprints WHERE id = ?")
+            .bind(sprint_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(KvikkError::NotFound(format!("sprint {sprint_id}")));
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn start_sprint(&self, sprint_id: &str) -> Result<Sprint> {
@@ -677,6 +804,32 @@ impl KvikkStore {
 
         tx.commit().await?;
         self.get_issue_by_key_or_id(&issue_id).await
+    }
+
+    pub async fn delete_issue(&self, key_or_id: &str) -> Result<()> {
+        let mut tx = self.writer.begin().await?;
+        let issue_id: String =
+            sqlx::query_scalar("SELECT id FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)")
+                .bind(key_or_id)
+                .bind(key_or_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| KvikkError::NotFound(format!("issue {key_or_id}")))?;
+
+        // Allow ON DELETE CASCADE on issue_events within this atomic transaction.
+        sqlx::query("DROP TRIGGER IF EXISTS trg_issue_events_no_delete")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM issues WHERE id = ?")
+            .bind(&issue_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(RECREATE_EVENTS_NO_DELETE_TRIGGER)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
     }
 
     /// O(1) board drag-and-drop move using fractional-index BLOB rank + optional column rebalance.
@@ -2506,5 +2659,16 @@ mod tests {
         assert_eq!(refreshed.subtasks.len(), 1);
         assert_eq!(refreshed.comments.len(), 1);
         assert_eq!(refreshed.issue.subtask_total, 1);
+
+        // Delete issue cascades cleanly and preserves append-only trigger on issue_events.
+        store.delete_issue("KVK-1").await.unwrap();
+        assert!(matches!(
+            store.get_issue_by_key_or_id("KVK-1").await,
+            Err(KvikkError::NotFound(_))
+        ));
+        let tamper_after = sqlx::query("DELETE FROM issue_events")
+            .execute(&store.writer)
+            .await;
+        assert!(tamper_after.is_err());
     }
 }
