@@ -59,6 +59,8 @@ pub async fn cmd_triage(
     let detail = store
         .create_issue(CreateIssueInput {
             project_id: project_id.to_string(),
+            issue_type: None,
+            epic_id: None,
             parent_id: None,
             sprint_id: None,
             status: Some(IssueStatus::Triage),
@@ -110,6 +112,8 @@ pub async fn cmd_create(
     let detail = store
         .create_issue(CreateIssueInput {
             project_id: project_id.to_string(),
+            issue_type: None,
+            epic_id: None,
             parent_id: None,
             sprint_id: None,
             status: Some(IssueStatus::Todo),
@@ -135,6 +139,8 @@ pub async fn cmd_done(store: &KvikkStore, key: &str) -> Result<(), Box<dyn std::
             UpdateIssueInput {
                 title: None,
                 description: None,
+                issue_type: None,
+                epic_id: None,
                 status: Some(IssueStatus::Done),
                 priority: None,
                 sprint_id: None,

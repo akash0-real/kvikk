@@ -1,5 +1,36 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueType {
+    Story,
+    Bug,
+    #[default]
+    Task,
+    Epic,
+}
+
+impl IssueType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Story => "story",
+            Self::Bug => "bug",
+            Self::Task => "task",
+            Self::Epic => "epic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "story" => Some(Self::Story),
+            "bug" => Some(Self::Bug),
+            "task" => Some(Self::Task),
+            "epic" => Some(Self::Epic),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueStatus {
@@ -130,6 +161,9 @@ pub struct Issue {
     pub id: String,
     pub project_id: String,
     pub key: String,
+    #[serde(default)]
+    pub issue_type: IssueType,
+    pub epic_id: Option<String>,
     pub parent_id: Option<String>,
     pub sprint_id: Option<String>,
     pub status: IssueStatus,
@@ -223,11 +257,15 @@ pub struct CreateSprintInput {
 pub struct UpdateSprintInput {
     pub name: Option<String>,
     pub goal: Option<String>,
+    pub start_date: Option<Option<String>>,
+    pub end_date: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateIssueInput {
     pub project_id: String,
+    pub issue_type: Option<IssueType>,
+    pub epic_id: Option<String>,
     pub parent_id: Option<String>,
     pub sprint_id: Option<String>,
     pub status: Option<IssueStatus>,
@@ -249,6 +287,8 @@ pub struct CreateIssueInput {
 pub struct UpdateIssueInput {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub issue_type: Option<IssueType>,
+    pub epic_id: Option<Option<String>>,
     pub status: Option<IssueStatus>,
     pub priority: Option<IssuePriority>,
     pub sprint_id: Option<Option<String>>,
@@ -331,7 +371,22 @@ pub struct User {
     pub subject: String,
     pub email: Option<String>,
     pub name: String,
+    pub role: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiTokenInfo {
+    pub id: String,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedApiToken {
+    pub info: ApiTokenInfo,
+    pub plaintext: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

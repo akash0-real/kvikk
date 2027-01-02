@@ -1,10 +1,27 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
+
+static PASSWORD_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+
+fn password_limiter() -> &'static Semaphore {
+    PASSWORD_SEMAPHORE.get_or_init(|| Semaphore::new(4))
+}
+
+fn hash_token(plaintext: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(plaintext.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 use crate::error::{KvikkError, Result};
 use crate::models::*;
@@ -326,13 +343,23 @@ impl KvikkStore {
         if let Some(goal) = input.goal {
             sprint.goal = goal.trim().to_string();
         }
+        if let Some(start_date) = input.start_date {
+            sprint.start_date = clean_opt(start_date);
+        }
+        if let Some(end_date) = input.end_date {
+            sprint.end_date = clean_opt(end_date);
+        }
 
-        sqlx::query("UPDATE sprints SET name = ?, goal = ? WHERE id = ?")
-            .bind(&sprint.name)
-            .bind(&sprint.goal)
-            .bind(&sprint.id)
-            .execute(&self.writer)
-            .await?;
+        sqlx::query(
+            "UPDATE sprints SET name = ?, goal = ?, start_date = ?, end_date = ? WHERE id = ?",
+        )
+        .bind(&sprint.name)
+        .bind(&sprint.goal)
+        .bind(&sprint.start_date)
+        .bind(&sprint.end_date)
+        .bind(&sprint.id)
+        .execute(&self.writer)
+        .await?;
 
         Ok(sprint)
     }
@@ -433,7 +460,7 @@ impl KvikkStore {
         backlog_only: bool,
     ) -> Result<Vec<Issue>> {
         let mut sql = String::from(
-            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+            "SELECT i.id, i.project_id, i.key, i.issue_type, i.epic_id, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
@@ -471,7 +498,7 @@ impl KvikkStore {
 
     pub async fn get_issue_by_key_or_id(&self, key_or_id: &str) -> Result<IssueDetail> {
         let row = sqlx::query(
-            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+            "SELECT i.id, i.project_id, i.key, i.issue_type, i.epic_id, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
@@ -499,7 +526,7 @@ impl KvikkStore {
         .await?;
 
         let subtask_rows = sqlx::query(
-            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+            "SELECT i.id, i.project_id, i.key, i.issue_type, i.epic_id, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
@@ -572,6 +599,7 @@ impl KvikkStore {
         }
 
         let status = input.status.unwrap_or(IssueStatus::Todo);
+        let issue_type = input.issue_type.unwrap_or(IssueType::Task);
         let priority = input.priority.unwrap_or(IssuePriority::Medium);
         let actor = input.actor.unwrap_or_else(|| "human".to_string());
         let now = now_ms();
@@ -621,14 +649,16 @@ impl KvikkStore {
 
         sqlx::query(
             "INSERT INTO issues \
-             (id, project_id, key, parent_id, sprint_id, status, priority, rank, title, description, \
+             (id, project_id, key, issue_type, epic_id, parent_id, sprint_id, status, priority, rank, title, description, \
               tags, assignee_dev, assignee_reviewer, assignee_qa, \
               carried_count, added_mid_sprint, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
         )
         .bind(&issue_id)
         .bind(&input.project_id)
         .bind(&issue_key)
+        .bind(issue_type.as_str())
+        .bind(&input.epic_id)
         .bind(&input.parent_id)
         .bind(&input.sprint_id)
         .bind(status.as_str())
@@ -690,7 +720,7 @@ impl KvikkStore {
         let now = now_ms();
 
         let existing = sqlx::query(
-            "SELECT id, project_id, status, priority, sprint_id, title, description, tags, \
+            "SELECT id, project_id, issue_type, epic_id, status, priority, sprint_id, title, description, tags, \
                     assignee_dev, assignee_reviewer, assignee_qa, story_points, updated_at \
              FROM issues WHERE id = ? OR UPPER(key) = UPPER(?)",
         )
@@ -702,6 +732,8 @@ impl KvikkStore {
 
         let issue_id: String = existing.get("id");
         let project_id: String = existing.get("project_id");
+        let old_type: String = existing.get("issue_type");
+        let old_epic_id: Option<String> = existing.get("epic_id");
         let old_status: String = existing.get("status");
         let old_priority: String = existing.get("priority");
         let old_sprint_id: Option<String> = existing.get("sprint_id");
@@ -750,6 +782,11 @@ impl KvikkStore {
             Some(t) => serde_json::to_string(&clean_tags(t)).unwrap_or_else(|_| "[]".into()),
             None => old_tags,
         };
+        let new_type = input
+            .issue_type
+            .map(|t| t.as_str().to_string())
+            .unwrap_or(old_type);
+        let new_epic_id = input.epic_id.unwrap_or(old_epic_id);
         let new_priority = input
             .priority
             .map(|p| p.as_str().to_string())
@@ -768,12 +805,14 @@ impl KvikkStore {
 
         sqlx::query(
             "UPDATE issues \
-             SET title = ?, description = ?, tags = ?, status = ?, priority = ?, sprint_id = ?, \
+             SET title = ?, description = ?, issue_type = ?, epic_id = ?, tags = ?, status = ?, priority = ?, sprint_id = ?, \
                  assignee_dev = ?, assignee_reviewer = ?, assignee_qa = ?, story_points = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(&new_title)
         .bind(&new_description)
+        .bind(&new_type)
+        .bind(&new_epic_id)
         .bind(&new_tags)
         .bind(&new_status)
         .bind(&new_priority)
@@ -1240,7 +1279,7 @@ impl KvikkStore {
             .join(" ");
 
         let rows = sqlx::query(
-            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+            "SELECT i.id, i.project_id, i.key, i.issue_type, i.epic_id, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
@@ -1300,7 +1339,7 @@ impl KvikkStore {
         .await?;
 
         let issue_rows = sqlx::query(
-            "SELECT i.id, i.project_id, i.key, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
+            "SELECT i.id, i.project_id, i.key, i.issue_type, i.epic_id, i.parent_id, i.sprint_id, i.status, i.priority, i.rank, \
                     i.title, i.description, i.tags, i.leased_by, i.lease_expires_at, \
                     i.assignee_dev, i.assignee_reviewer, i.assignee_qa, \
                     i.story_points, i.poker_revealed, \
@@ -1455,6 +1494,8 @@ impl KvikkStore {
         let created = self
             .create_issue(CreateIssueInput {
                 project_id,
+                issue_type: Some(IssueType::Task),
+                epic_id: None,
                 parent_id: None,
                 sprint_id: None,
                 status: Some(IssueStatus::Todo),
@@ -2057,6 +2098,261 @@ impl KvikkStore {
         Ok(summary)
     }
 
+    pub async fn has_any_users(&self) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.reader)
+            .await?;
+        Ok(count > 0)
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<User>> {
+        let rows = sqlx::query(
+            "SELECT id, provider, subject, email, name, role, created_at \
+             FROM users ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        Ok(rows.into_iter().map(row_to_user).collect())
+    }
+
+    /// Registers a local email + password account using Argon2id (first user becomes admin).
+    pub async fn register_local_user(
+        &self,
+        name: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<(User, String)> {
+        let clean_name = name.trim().to_string();
+        let clean_email = email.trim().to_lowercase();
+        if clean_name.is_empty() {
+            return Err(KvikkError::Validation("display name is required".into()));
+        }
+        if !clean_email.contains('@') || clean_email.len() < 5 {
+            return Err(KvikkError::Validation(
+                "valid email address is required".into(),
+            ));
+        }
+        if password.len() < 8 {
+            return Err(KvikkError::Validation(
+                "password must be at least 8 characters".into(),
+            ));
+        }
+
+        let pw = password.to_string();
+        let _permit = password_limiter()
+            .acquire()
+            .await
+            .map_err(|_| KvikkError::Validation("auth service busy".into()))?;
+        let hash = tokio::task::spawn_blocking(move || {
+            let salt = SaltString::encode_b64(&Uuid::new_v4().into_bytes())
+                .map_err(|e| KvikkError::Validation(format!("salt generation failed: {e}")))?;
+            Argon2::default()
+                .hash_password(pw.as_bytes(), &salt)
+                .map(|h| h.to_string())
+                .map_err(|e| KvikkError::Validation(format!("password hashing failed: {e}")))
+        })
+        .await
+        .map_err(|e| KvikkError::Validation(format!("hash worker failed: {e}")))??;
+
+        let now = now_ms();
+        let expires_at = now + 7 * 86_400_000;
+        let mut tx = self.writer.begin().await?;
+
+        let dup: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE LOWER(email) = ? AND provider = 'local'",
+        )
+        .bind(&clean_email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if dup.is_some() {
+            return Err(KvikkError::Conflict(
+                "an account with that email already exists".into(),
+            ));
+        }
+
+        let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await?;
+        let role = if user_count == 0 { "admin" } else { "member" }.to_string();
+
+        let user_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO users (id, provider, subject, email, name, password_hash, role, created_at) \
+             VALUES (?, 'local', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&user_id)
+        .bind(&clean_email)
+        .bind(&clean_email)
+        .bind(&clean_name)
+        .bind(&hash)
+        .bind(&role)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let session_id = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&session_id)
+        .bind(&user_id)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok((
+            User {
+                id: user_id,
+                provider: "local".into(),
+                subject: clean_email.clone(),
+                email: Some(clean_email),
+                name: clean_name,
+                role,
+                created_at: now,
+            },
+            session_id,
+        ))
+    }
+
+    /// Authenticates a local email + password user via Argon2id and creates a 7-day SQLite session.
+    pub async fn login_local_user(&self, email: &str, password: &str) -> Result<(User, String)> {
+        let clean_email = email.trim().to_lowercase();
+        let row = sqlx::query(
+            "SELECT id, provider, subject, email, name, role, password_hash, created_at \
+             FROM users WHERE LOWER(email) = ? AND provider = 'local'",
+        )
+        .bind(&clean_email)
+        .fetch_optional(&self.reader)
+        .await?
+        .ok_or_else(|| KvikkError::Forbidden("invalid email or password".into()))?;
+
+        let stored_hash: Option<String> = row.get("password_hash");
+        let Some(stored_hash) = stored_hash else {
+            return Err(KvikkError::Forbidden("invalid email or password".into()));
+        };
+
+        let pw = password.to_string();
+        let _permit = password_limiter()
+            .acquire()
+            .await
+            .map_err(|_| KvikkError::Validation("auth service busy".into()))?;
+        let valid = tokio::task::spawn_blocking(move || {
+            let Ok(parsed) = PasswordHash::new(&stored_hash) else {
+                return false;
+            };
+            Argon2::default()
+                .verify_password(pw.as_bytes(), &parsed)
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+
+        if !valid {
+            return Err(KvikkError::Forbidden("invalid email or password".into()));
+        }
+
+        let user = row_to_user(row);
+        let now = now_ms();
+        let expires_at = now + 7 * 86_400_000;
+        let session_id = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&session_id)
+        .bind(&user.id)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+
+        Ok((user, session_id))
+    }
+
+    pub async fn create_api_token(&self, user_id: &str, name: &str) -> Result<CreatedApiToken> {
+        let label = name.trim();
+        if label.is_empty() {
+            return Err(KvikkError::Validation("token name is required".into()));
+        }
+        let raw_secret = format!(
+            "kvikk_{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let prefix = raw_secret.chars().take(14).collect::<String>();
+        let hashed = hash_token(&raw_secret);
+        let id = Uuid::new_v4().to_string();
+        let now = now_ms();
+
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(label)
+        .bind(&prefix)
+        .bind(&hashed)
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+
+        Ok(CreatedApiToken {
+            info: ApiTokenInfo {
+                id,
+                name: label.to_string(),
+                prefix,
+                created_at: now,
+            },
+            plaintext: raw_secret,
+        })
+    }
+
+    pub async fn list_api_tokens(&self, user_id: &str) -> Result<Vec<ApiTokenInfo>> {
+        let rows = sqlx::query(
+            "SELECT id, name, prefix, created_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.reader)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ApiTokenInfo {
+                id: r.get("id"),
+                name: r.get("name"),
+                prefix: r.get("prefix"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn revoke_api_token(&self, user_id: &str, token_id: &str) -> Result<()> {
+        let affected = sqlx::query("DELETE FROM api_tokens WHERE id = ? AND user_id = ?")
+            .bind(token_id)
+            .bind(user_id)
+            .execute(&self.writer)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(KvikkError::NotFound(format!("api_token {token_id}")));
+        }
+        Ok(())
+    }
+
+    pub async fn resolve_api_token_user(&self, plaintext: &str) -> Result<Option<User>> {
+        let hashed = hash_token(plaintext);
+        let row = sqlx::query(
+            "SELECT u.id, u.provider, u.subject, u.email, u.name, u.role, u.created_at \
+             FROM api_tokens t JOIN users u ON u.id = t.user_id \
+             WHERE t.token_hash = ?",
+        )
+        .bind(&hashed)
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(row.map(row_to_user))
+    }
+
     /// Upserts an OIDC / GitHub OAuth2 user strictly by (provider, subject) and creates a 7-day SQLite session.
     pub async fn upsert_user_and_session(
         &self,
@@ -2074,38 +2370,44 @@ impl KvikkStore {
         };
 
         let mut tx = self.writer.begin().await?;
-        let existing_id: Option<String> =
-            sqlx::query_scalar("SELECT id FROM users WHERE provider = ? AND subject = ?")
+        let existing: Option<(String, String)> =
+            sqlx::query("SELECT id, role FROM users WHERE provider = ? AND subject = ?")
                 .bind(provider)
                 .bind(subject)
                 .fetch_optional(&mut *tx)
-                .await?;
+                .await?
+                .map(|r| (r.get("id"), r.get("role")));
 
-        let user_id = match existing_id {
-            Some(id) => {
+        let (user_id, role) = match existing {
+            Some((id, role)) => {
                 sqlx::query("UPDATE users SET email = COALESCE(?, email), name = ? WHERE id = ?")
                     .bind(email)
                     .bind(&display_name)
                     .bind(&id)
                     .execute(&mut *tx)
                     .await?;
-                id
+                (id, role)
             }
             None => {
+                let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let role = if user_count == 0 { "admin" } else { "member" }.to_string();
                 let id = Uuid::new_v4().to_string();
                 sqlx::query(
-                    "INSERT INTO users (id, provider, subject, email, name, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO users (id, provider, subject, email, name, role, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&id)
                 .bind(provider)
                 .bind(subject)
                 .bind(email)
                 .bind(&display_name)
+                .bind(&role)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
-                id
+                (id, role)
             }
         };
 
@@ -2128,6 +2430,7 @@ impl KvikkStore {
             subject: subject.to_string(),
             email: email.map(str::to_string),
             name: display_name,
+            role,
             created_at: now,
         };
         Ok((user, session_id))
@@ -2136,7 +2439,7 @@ impl KvikkStore {
     pub async fn get_session_user(&self, session_id: &str) -> Result<Option<User>> {
         let now = now_ms();
         let row = sqlx::query(
-            "SELECT u.id, u.provider, u.subject, u.email, u.name, u.created_at \
+            "SELECT u.id, u.provider, u.subject, u.email, u.name, u.role, u.created_at \
              FROM sessions s JOIN users u ON u.id = s.user_id \
              WHERE s.id = ? AND s.expires_at > ?",
         )
@@ -2145,14 +2448,7 @@ impl KvikkStore {
         .fetch_optional(&self.reader)
         .await?;
 
-        Ok(row.map(|r| User {
-            id: r.get("id"),
-            provider: r.get("provider"),
-            subject: r.get("subject"),
-            email: r.get("email"),
-            name: r.get("name"),
-            created_at: r.get("created_at"),
-        }))
+        Ok(row.map(row_to_user))
     }
 
     pub async fn revoke_session(&self, session_id: &str) -> Result<()> {
@@ -2305,6 +2601,8 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
         .collect();
 
     for (col, def) in [
+        ("issue_type", "TEXT NOT NULL DEFAULT 'task'"),
+        ("epic_id", "TEXT REFERENCES issues(id) ON DELETE SET NULL"),
         ("parent_id", "TEXT REFERENCES issues(id) ON DELETE CASCADE"),
         ("tags", "TEXT NOT NULL DEFAULT '[]'"),
         ("assignee_dev", "TEXT"),
@@ -2352,6 +2650,8 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
             subject TEXT NOT NULL, \
             email TEXT, \
             name TEXT NOT NULL, \
+            password_hash TEXT, \
+            role TEXT NOT NULL DEFAULT 'member', \
             created_at INTEGER NOT NULL, \
             UNIQUE(provider, subject) \
         ); \
@@ -2360,12 +2660,48 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, \
             expires_at INTEGER NOT NULL, \
             created_at INTEGER NOT NULL \
+        ); \
+        CREATE TABLE IF NOT EXISTS api_tokens ( \
+            id TEXT PRIMARY KEY NOT NULL, \
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, \
+            name TEXT NOT NULL, \
+            prefix TEXT NOT NULL, \
+            token_hash TEXT NOT NULL UNIQUE, \
+            created_at INTEGER NOT NULL \
         );",
     )
     .execute(pool)
     .await?;
 
+    let user_cols: Vec<String> = sqlx::query("PRAGMA table_info(users)")
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|r| r.get::<String, _>("name"))
+        .collect();
+    for (col, def) in [
+        ("password_hash", "TEXT"),
+        ("role", "TEXT NOT NULL DEFAULT 'member'"),
+    ] {
+        if !user_cols.iter().any(|c| c == col) {
+            let ddl = format!("ALTER TABLE users ADD COLUMN {col} {def}");
+            sqlx::query(&ddl).execute(pool).await?;
+        }
+    }
+
     Ok(())
+}
+
+fn row_to_user(r: sqlx::sqlite::SqliteRow) -> User {
+    User {
+        id: r.get("id"),
+        provider: r.get("provider"),
+        subject: r.get("subject"),
+        email: r.get("email"),
+        name: r.get("name"),
+        role: r.get("role"),
+        created_at: r.get("created_at"),
+    }
 }
 
 fn row_to_sprint(r: sqlx::sqlite::SqliteRow) -> Sprint {
@@ -2383,6 +2719,7 @@ fn row_to_sprint(r: sqlx::sqlite::SqliteRow) -> Sprint {
 }
 
 fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
+    let type_str: String = r.get("issue_type");
     let status_str: String = r.get("status");
     let priority_str: String = r.get("priority");
     let added_mid: i64 = r.get("added_mid_sprint");
@@ -2393,6 +2730,8 @@ fn row_to_issue(r: sqlx::sqlite::SqliteRow) -> Issue {
         id: r.get("id"),
         project_id: r.get("project_id"),
         key: r.get("key"),
+        issue_type: IssueType::parse(&type_str).unwrap_or(IssueType::Task),
+        epic_id: r.get("epic_id"),
         parent_id: r.get("parent_id"),
         sprint_id: r.get("sprint_id"),
         status: IssueStatus::parse(&status_str).unwrap_or(IssueStatus::Todo),
@@ -2471,6 +2810,8 @@ mod tests {
         let created = store
             .create_issue(CreateIssueInput {
                 project_id: proj.id.clone(),
+                issue_type: Some(IssueType::Story),
+                epic_id: None,
                 parent_id: None,
                 sprint_id: None,
                 status: Some(IssueStatus::Todo),
@@ -2528,6 +2869,8 @@ mod tests {
                 UpdateIssueInput {
                     title: None,
                     description: None,
+                    issue_type: None,
+                    epic_id: None,
                     status: Some(IssueStatus::Done),
                     priority: None,
                     sprint_id: None,
@@ -2629,6 +2972,8 @@ mod tests {
         let sub = store
             .create_issue(CreateIssueInput {
                 project_id: proj.id.clone(),
+                issue_type: Some(IssueType::Task),
+                epic_id: None,
                 parent_id: Some(created.issue.id.clone()),
                 sprint_id: None,
                 status: Some(IssueStatus::Todo),
@@ -2670,5 +3015,110 @@ mod tests {
             .execute(&store.writer)
             .await;
         assert!(tamper_after.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_argon2_auth_tokens_and_epics() {
+        let store = KvikkStore::open_in_memory().await.unwrap();
+        assert!(!store.has_any_users().await.unwrap());
+
+        let (admin, sid) = store
+            .register_local_user("Akash", "akash@example.com", "supersecret1")
+            .await
+            .unwrap();
+        assert_eq!(admin.role, "admin");
+        assert!(store.has_any_users().await.unwrap());
+
+        let session_user = store.get_session_user(&sid).await.unwrap().unwrap();
+        assert_eq!(session_user.id, admin.id);
+
+        let (member, _) = store
+            .register_local_user("Sam", "sam@example.com", "supersecret2")
+            .await
+            .unwrap();
+        assert_eq!(member.role, "member");
+        assert_eq!(store.list_users().await.unwrap().len(), 2);
+
+        // Wrong password fails; right password succeeds.
+        assert!(
+            store
+                .login_local_user("akash@example.com", "wrongpass")
+                .await
+                .is_err()
+        );
+        let (logged_in, _) = store
+            .login_local_user("akash@example.com", "supersecret1")
+            .await
+            .unwrap();
+        assert_eq!(logged_in.id, admin.id);
+
+        // Personal API token creation, resolution, and revocation.
+        let tok = store
+            .create_api_token(&admin.id, "Claude MCP")
+            .await
+            .unwrap();
+        let resolved = store
+            .resolve_api_token_user(&tok.plaintext)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.id, admin.id);
+        store
+            .revoke_api_token(&admin.id, &tok.info.id)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .resolve_api_token_user(&tok.plaintext)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Epic + Story linking.
+        let proj = store.ensure_default_project().await.unwrap();
+        let epic = store
+            .create_issue(CreateIssueInput {
+                project_id: proj.id.clone(),
+                issue_type: Some(IssueType::Epic),
+                epic_id: None,
+                parent_id: None,
+                sprint_id: None,
+                status: Some(IssueStatus::Todo),
+                priority: Some(IssuePriority::High),
+                title: "Auth & Permissions".into(),
+                description: "".into(),
+                tags: vec![],
+                dod_labels: vec![],
+                assignee_dev: None,
+                assignee_reviewer: None,
+                assignee_qa: None,
+                actor: Some(admin.name.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(epic.issue.issue_type, IssueType::Epic);
+
+        let story = store
+            .create_issue(CreateIssueInput {
+                project_id: proj.id.clone(),
+                issue_type: Some(IssueType::Story),
+                epic_id: Some(epic.issue.id.clone()),
+                parent_id: None,
+                sprint_id: None,
+                status: Some(IssueStatus::Todo),
+                priority: Some(IssuePriority::Medium),
+                title: "Add Login Page".into(),
+                description: "".into(),
+                tags: vec![],
+                dod_labels: vec![],
+                assignee_dev: Some(admin.name.clone()),
+                assignee_reviewer: None,
+                assignee_qa: None,
+                actor: Some(admin.name.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(story.issue.epic_id.as_deref(), Some(epic.issue.id.as_str()));
     }
 }

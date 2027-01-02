@@ -369,6 +369,8 @@ async fn call_tool(
                     UpdateIssueInput {
                         title: None,
                         description: None,
+                        issue_type: None,
+                        epic_id: None,
                         status: Some(status),
                         priority: None,
                         sprint_id: None,
@@ -406,6 +408,8 @@ async fn call_tool(
             let detail = store
                 .create_issue(CreateIssueInput {
                     project_id: project_id.to_string(),
+                    issue_type: None,
+                    epic_id: None,
                     parent_id: None,
                     sprint_id: None,
                     status: Some(IssueStatus::Triage),

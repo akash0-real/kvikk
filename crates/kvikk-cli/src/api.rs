@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -133,13 +133,26 @@ struct AddCommentBody {
 }
 
 #[derive(Deserialize)]
-struct LoginBody {
-    token: String,
+struct RegisterBody {
+    name: String,
+    email: String,
+    password: String,
 }
 
-pub fn router(store: KvikkStore) -> Router {
-    router_with_auth(store, AuthConfig::from_env())
+#[derive(Deserialize)]
+struct LoginBody {
+    email: Option<String>,
+    password: Option<String>,
+    token: Option<String>,
 }
+
+#[derive(Deserialize)]
+struct CreateTokenBody {
+    name: String,
+}
+
+#[derive(Clone)]
+struct CurrentUser(Option<kvikk_core::User>);
 
 fn router_with_auth(store: KvikkStore, auth: AuthConfig) -> Router {
     let (tx, _) = broadcast::channel(64);
@@ -147,6 +160,9 @@ fn router_with_auth(store: KvikkStore, auth: AuthConfig) -> Router {
 
     let protected_api = Router::new()
         .route("/events", get(sse_events))
+        .route("/users", get(list_users))
+        .route("/auth/tokens", get(list_api_tokens).post(create_api_token))
+        .route("/auth/tokens/{token_id}", delete(revoke_api_token))
         .route("/projects", get(list_projects).post(create_project))
         .route(
             "/projects/{project_id}",
@@ -189,6 +205,7 @@ fn router_with_auth(store: KvikkStore, auth: AuthConfig) -> Router {
     let public_api = Router::new()
         .route("/health", get(health))
         .route("/auth/status", get(auth_status))
+        .route("/auth/register", post(auth_register))
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
         .route("/auth/github", get(auth_github_start))
@@ -239,21 +256,24 @@ async fn resolve_auth(state: &AppState, headers: &HeaderMap) -> (bool, Option<kv
         return (true, None);
     }
 
-    if let Some(ref expected) = state.auth.api_token {
-        if let Some(auth_hdr) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            && let Some(bearer) = auth_hdr.strip_prefix("Bearer ")
-            && bearer == expected
-        {
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_hdr.strip_prefix("Bearer ")
+    {
+        if state.auth.api_token.as_deref() == Some(bearer) {
             return (true, None);
         }
+        if let Ok(Some(user)) = state.store.resolve_api_token_user(bearer).await {
+            return (true, Some(user));
+        }
+    }
 
-        if let Some(cookie) = auth::extract_cookie(headers, "kvikk_session")
-            && cookie == session_cookie_value(expected)
-        {
-            return (true, None);
-        }
+    if let Some(ref expected) = state.auth.api_token
+        && let Some(cookie) = auth::extract_cookie(headers, "kvikk_session")
+        && cookie == session_cookie_value(expected)
+    {
+        return (true, None);
     }
 
     if let Some(sid) = auth::extract_cookie(headers, "kvikk_uid")
@@ -265,8 +285,8 @@ async fn resolve_auth(state: &AppState, headers: &HeaderMap) -> (bool, Option<kv
     (false, None)
 }
 
-async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let (ok, _) = resolve_auth(&state, req.headers()).await;
+async fn require_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let (ok, user) = resolve_auth(&state, req.headers()).await;
     if !ok {
         return (
             StatusCode::UNAUTHORIZED,
@@ -274,14 +294,18 @@ async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -
         )
             .into_response();
     }
+    req.extensions_mut().insert(CurrentUser(user));
     next.run(req).await
 }
 
 async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
     let (authenticated, user) = resolve_auth(&state, &headers).await;
+    let has_users = state.store.has_any_users().await.unwrap_or(false);
     Json(json!({
         "auth_enabled": state.auth.any_auth_enabled(),
         "authenticated": authenticated,
+        "has_users": has_users,
+        "password_enabled": state.auth.any_auth_enabled(),
         "token_enabled": state.auth.api_token.is_some(),
         "github_enabled": state.auth.github_enabled(),
         "oidc_enabled": state.auth.oidc_enabled(),
@@ -289,24 +313,103 @@ async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<
     }))
 }
 
+async fn auth_register(State(state): State<AppState>, Json(body): Json<RegisterBody>) -> Response {
+    match state
+        .store
+        .register_local_user(&body.name, &body.email, &body.password)
+        .await
+    {
+        Ok((user, sid)) => {
+            let cookie = state.auth.cookie_header("kvikk_uid", &sid, 604800);
+            state.notify("user_joined");
+            (
+                [(header::SET_COOKIE, cookie)],
+                Json(json!({ "authenticated": true, "user": user })),
+            )
+                .into_response()
+        }
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
 async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
-    let Some(ref expected) = state.auth.api_token else {
-        return Json(json!({ "authenticated": true })).into_response();
-    };
-    if body.token != *expected {
+    if let (Some(email), Some(password)) = (body.email.as_deref(), body.password.as_deref()) {
+        return match state.store.login_local_user(email, password).await {
+            Ok((user, sid)) => {
+                let cookie = state.auth.cookie_header("kvikk_uid", &sid, 604800);
+                (
+                    [(header::SET_COOKIE, cookie)],
+                    Json(json!({ "authenticated": true, "user": user })),
+                )
+                    .into_response()
+            }
+            Err(_) => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid email or password" })),
+            )
+                .into_response(),
+        };
+    }
+
+    if let Some(ref token) = body.token {
+        if let Some(ref expected) = state.auth.api_token
+            && token == expected
+        {
+            let sig = session_cookie_value(expected);
+            let cookie = state.auth.cookie_header("kvikk_session", &sig, 604800);
+            return (
+                [(header::SET_COOKIE, cookie)],
+                Json(json!({ "authenticated": true })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid access token" })),
         )
             .into_response();
     }
-    let sig = session_cookie_value(expected);
-    let cookie = state.auth.cookie_header("kvikk_session", &sig, 604800);
+
     (
-        [(header::SET_COOKIE, cookie)],
-        Json(json!({ "authenticated": true })),
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "provide email and password or access token" })),
     )
         .into_response()
+}
+
+async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<kvikk_core::User>> {
+    Ok(Json(state.store.list_users().await?))
+}
+
+async fn list_api_tokens(
+    State(state): State<AppState>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
+) -> ApiResult<Vec<kvikk_core::ApiTokenInfo>> {
+    let Some(u) = user else {
+        return Ok(Json(vec![]));
+    };
+    Ok(Json(state.store.list_api_tokens(&u.id).await?))
+}
+
+async fn create_api_token(
+    State(state): State<AppState>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
+    Json(body): Json<CreateTokenBody>,
+) -> ApiResult<kvikk_core::CreatedApiToken> {
+    let u = user.ok_or_else(|| {
+        KvikkError::Forbidden("sign in with a user account to create personal API tokens".into())
+    })?;
+    Ok(Json(state.store.create_api_token(&u.id, &body.name).await?))
+}
+
+async fn revoke_api_token(
+    State(state): State<AppState>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
+    Path(token_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let u = user.ok_or_else(|| KvikkError::Forbidden("user session required".into()))?;
+    state.store.revoke_api_token(&u.id, &token_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -437,10 +540,16 @@ async fn auth_oidc_callback(
 
 async fn add_comment(
     State(state): State<AppState>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
     Path(key_or_id): Path<String>,
     Json(body): Json<AddCommentBody>,
 ) -> ApiResult<kvikk_core::IssueComment> {
-    let author = body.author.as_deref().unwrap_or("human");
+    let fallback = user.as_ref().map(|u| u.name.as_str()).unwrap_or("human");
+    let author = body
+        .author
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback);
     let comment = state
         .store
         .add_comment(&key_or_id, author, &body.body)
@@ -458,11 +567,27 @@ async fn delete_comment(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn serve(store: KvikkStore, host: &str, port: u16) -> Result<(), std::io::Error> {
+pub async fn serve(
+    store: KvikkStore,
+    host: &str,
+    port: u16,
+    no_auth: bool,
+) -> Result<(), std::io::Error> {
+    let mut auth = AuthConfig::from_env();
+    if no_auth {
+        auth.disable_auth = true;
+    }
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("Kvikk running at http://{addr} (SSE: /api/events, MCP: /mcp & /mcp/readonly)");
-    axum::serve(listener, router(store)).await
+    tracing::info!(
+        "Kvikk running at http://{addr} (auth: {}, SSE: /api/events, MCP: /mcp & /mcp/readonly)",
+        if auth.any_auth_enabled() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    axum::serve(listener, router_with_auth(store, auth)).await
 }
 
 async fn health() -> Json<Value> {
@@ -630,8 +755,12 @@ async fn list_issues(
 
 async fn create_issue(
     State(state): State<AppState>,
-    Json(input): Json<CreateIssueInput>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
+    Json(mut input): Json<CreateIssueInput>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
+    if input.actor.is_none() {
+        input.actor = user.map(|u| u.name);
+    }
     let detail = state.store.create_issue(input).await?;
     state.notify("issue_created");
     Ok(Json(detail))
@@ -646,9 +775,13 @@ async fn get_issue(
 
 async fn update_issue(
     State(state): State<AppState>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
     Path(key_or_id): Path<String>,
-    Json(input): Json<UpdateIssueInput>,
+    Json(mut input): Json<UpdateIssueInput>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
+    if input.actor.is_none() {
+        input.actor = user.map(|u| u.name);
+    }
     let detail = state.store.update_issue(&key_or_id, input, false).await?;
     state.notify("issue_updated");
     Ok(Json(detail))
@@ -665,9 +798,13 @@ async fn delete_issue(
 
 async fn move_issue(
     State(state): State<AppState>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
     Path(key_or_id): Path<String>,
-    Json(input): Json<MoveIssueInput>,
+    Json(mut input): Json<MoveIssueInput>,
 ) -> ApiResult<kvikk_core::IssueDetail> {
+    if input.actor.is_none() {
+        input.actor = user.map(|u| u.name);
+    }
     let detail = state.store.move_issue(&key_or_id, input).await?;
     state.notify("issue_moved");
     Ok(Json(detail))
@@ -931,6 +1068,8 @@ async fn github_webhook(
                 UpdateIssueInput {
                     title: None,
                     description: None,
+                    issue_type: None,
+                    epic_id: None,
                     status: Some(next_status),
                     priority: None,
                     sprint_id: None,
@@ -1063,7 +1202,13 @@ mod tests {
     #[tokio::test]
     async fn project_sprint_issue_crud_and_delete() {
         let store = KvikkStore::open_in_memory().await.unwrap();
-        let app = router_with_auth(store, AuthConfig::default());
+        let app = router_with_auth(
+            store,
+            AuthConfig {
+                disable_auth: true,
+                ..Default::default()
+            },
+        );
 
         // Create two projects.
         let p1 = json_body(
@@ -1289,12 +1434,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_auth_register_login_and_personal_token() {
+        let store = KvikkStore::open_in_memory().await.unwrap();
+        let app = router_with_auth(store, AuthConfig::default());
+
+        // By default, auth is required and /api/projects returns 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Register first user (admin) and extract session cookie.
+        let reg = app
+            .clone()
+            .oneshot(json_req(
+                Method::POST,
+                "/api/auth/register",
+                json!({
+                    "name": "Akash",
+                    "email": "akash@kvikk.dev",
+                    "password": "password123"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::OK);
+        let cookie = reg
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Mint a personal API token using the session cookie.
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/tokens")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(json!({ "name": "Cursor MCP" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_json = json_body(tok_res).await;
+        let plaintext = tok_json["plaintext"].as_str().unwrap().to_string();
+
+        // Personal API token authorizes /api/users via Bearer header.
+        let users_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/users")
+                    .header(header::AUTHORIZATION, format!("Bearer {plaintext}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(users_res.status(), StatusCode::OK);
+        let users = json_body(users_res).await;
+        assert_eq!(users.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn github_webhook_hmac_verification() {
         let store = KvikkStore::open_in_memory().await.unwrap();
         let proj = store.ensure_default_project().await.unwrap();
         let created = store
             .create_issue(CreateIssueInput {
                 project_id: proj.id,
+                issue_type: None,
+                epic_id: None,
                 parent_id: None,
                 sprint_id: None,
                 status: Some(IssueStatus::InProgress),

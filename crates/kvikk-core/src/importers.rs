@@ -248,6 +248,8 @@ pub fn into_create_input(
 ) -> CreateIssueInput {
     CreateIssueInput {
         project_id: project_id.to_string(),
+        issue_type: None,
+        epic_id: None,
         parent_id: None,
         sprint_id: None,
         status: Some(ticket.status),

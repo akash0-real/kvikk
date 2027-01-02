@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Default)]
 pub struct AuthConfig {
+    pub disable_auth: bool,
     pub api_token: Option<String>,
     pub public_url: String,
     pub github_client_id: Option<String>,
@@ -26,7 +27,12 @@ impl AuthConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
+        let disable_auth = matches!(
+            env_opt("KVIKK_NO_AUTH").as_deref(),
+            Some("1" | "true" | "TRUE" | "yes")
+        );
         Self {
+            disable_auth,
             api_token: env_opt("KVIKK_API_TOKEN"),
             public_url: env_opt("KVIKK_PUBLIC_URL")
                 .unwrap_or_else(|| "http://127.0.0.1:8080".into())
@@ -52,7 +58,7 @@ impl AuthConfig {
     }
 
     pub fn any_auth_enabled(&self) -> bool {
-        self.api_token.is_some() || self.github_enabled() || self.oidc_enabled()
+        !self.disable_auth
     }
 
     pub fn cookie_header(&self, name: &str, value: &str, max_age: i64) -> String {
