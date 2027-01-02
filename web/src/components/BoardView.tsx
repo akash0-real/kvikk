@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   draggable,
   dropTargetForElements,
@@ -14,6 +14,7 @@ const BOARD_COLUMNS: { status: IssueStatus; label: string }[] = [
 
 interface BoardViewProps {
   issues: Issue[];
+  epicTitles?: Map<string, string>;
   onSelectIssue: (key: string) => void;
   onMoveIssue: (args: {
     key: string;
@@ -22,12 +23,15 @@ interface BoardViewProps {
     after_issue_id?: string | null;
     expected_updated_at: number;
   }) => void;
+  onQuickAdd: (status: IssueStatus, title: string) => void;
 }
 
 export function BoardView({
   issues,
+  epicTitles,
   onSelectIssue,
   onMoveIssue,
+  onQuickAdd,
 }: BoardViewProps) {
   return (
     <div className="board-grid">
@@ -39,8 +43,10 @@ export function BoardView({
             status={col.status}
             label={col.label}
             issues={colIssues}
+            epicTitles={epicTitles}
             onSelectIssue={onSelectIssue}
             onMoveIssue={onMoveIssue}
+            onQuickAdd={onQuickAdd}
           />
         );
       })}
@@ -52,19 +58,34 @@ interface BoardColumnProps {
   status: IssueStatus;
   label: string;
   issues: Issue[];
+  epicTitles?: Map<string, string>;
   onSelectIssue: (key: string) => void;
   onMoveIssue: BoardViewProps['onMoveIssue'];
+  onQuickAdd: (status: IssueStatus, title: string) => void;
 }
 
 function BoardColumn({
   status,
   label,
   issues,
+  epicTitles,
   onSelectIssue,
   onMoveIssue,
+  onQuickAdd,
 }: BoardColumnProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [isOver, setIsOver] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [quickTitle, setQuickTitle] = useState('');
+
+  const handleQuickSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickTitle.trim();
+    if (!trimmed) return;
+    onQuickAdd(status, trimmed);
+    setQuickTitle('');
+    setAdding(false);
+  };
 
   useEffect(() => {
     const el = ref.current;
@@ -113,6 +134,7 @@ function BoardColumn({
           <IssueCard
             key={issue.id}
             issue={issue}
+            epicTitle={issue.epic_id ? epicTitles?.get(issue.epic_id) ?? null : null}
             prevIssueId={idx > 0 ? issues[idx - 1].id : null}
             onSelect={() => onSelectIssue(issue.key)}
             onDropBefore={(dragged) => {
@@ -128,18 +150,62 @@ function BoardColumn({
           />
         ))}
       </div>
+
+      <div className="column-foot">
+        {adding ? (
+          <form onSubmit={handleQuickSubmit} className="quick-add-form">
+            <input
+              autoFocus
+              value={quickTitle}
+              onChange={(e) => setQuickTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setAdding(false);
+                  setQuickTitle('');
+                }
+              }}
+              placeholder={`Add to ${label}...`}
+              aria-label={`New ticket in ${label}`}
+            />
+            <div className="quick-add-actions">
+              <button type="submit" className="btn-primary">
+                Add
+              </button>
+              <button
+                type="button"
+                className="btn-text"
+                onClick={() => {
+                  setAdding(false);
+                  setQuickTitle('');
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : (
+          <button
+            type="button"
+            className="column-add-btn"
+            onClick={() => setAdding(true)}
+          >
+            + Add ticket
+          </button>
+        )}
+      </div>
     </section>
   );
 }
 
 interface IssueCardProps {
   issue: Issue;
+  epicTitle: string | null;
   prevIssueId: string | null;
   onSelect: () => void;
   onDropBefore: (dragged: Issue) => void;
 }
 
-function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
+function IssueCard({ issue, epicTitle, onSelect, onDropBefore }: IssueCardProps) {
   const ref = useRef<HTMLButtonElement>(null);
   const [dragging, setDragging] = useState(false);
   const [dropTarget, setDropTarget] = useState(false);
@@ -186,12 +252,22 @@ function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
       onClick={onSelect}
     >
       <div className="card-top">
-        <span className="issue-key">{issue.key}</span>
+        <span className="card-top-left">
+          <span className="type-code" data-type={issue.issue_type}>
+            {(issue.issue_type || 'task').toUpperCase()}
+          </span>
+          <span className="issue-key">{issue.key}</span>
+        </span>
         <span className="priority-text" data-priority={issue.priority}>
           {issue.priority}
         </span>
       </div>
       <p className="card-title">{issue.title}</p>
+      {epicTitle ? (
+        <div className="card-epic-row">
+          <span className="epic-tag">{epicTitle}</span>
+        </div>
+      ) : null}
       {(issue.dod_total > 0 ||
         issue.subtask_total > 0 ||
         issue.tags.length > 0 ||

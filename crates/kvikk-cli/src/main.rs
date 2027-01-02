@@ -31,6 +31,9 @@ enum Commands {
         host: String,
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Disable login requirement (only for local headless testing)
+        #[arg(long, env = "KVIKK_NO_AUTH", default_value_t = false)]
+        no_auth: bool,
     },
     /// Run the built-in MCP server over stdio for coding agents
     Mcp {
@@ -134,8 +137,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default_project = store.ensure_default_project().await?;
 
     match cli.command {
-        Commands::Serve { host, port } => {
-            api::serve(store, &host, port).await?;
+        Commands::Serve {
+            host,
+            port,
+            no_auth,
+        } => {
+            api::serve(store, &host, port, no_auth).await?;
         }
         Commands::Mcp { read_only } => {
             mcp::run_stdio(store, default_project.id, read_only).await?;

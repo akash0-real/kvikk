@@ -2,15 +2,22 @@ import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   api,
+  type Issue,
   type IssuePriority,
   type IssueStatus,
+  type IssueType,
   type Sprint,
+  type User,
 } from '../api';
 import { ModalDialog } from './ModalDialog';
+import { MarkdownPreview } from './MarkdownPreview';
 
 interface IssueDetailModalProps {
   issueKey: string | null;
   sprints: Sprint[];
+  epics: Issue[];
+  users: User[];
+  currentUser: User | null;
   onClose: () => void;
   onNotify: (msg: string) => void;
 }
@@ -18,6 +25,9 @@ interface IssueDetailModalProps {
 export function IssueDetailModal({
   issueKey,
   sprints,
+  epics,
+  users,
+  currentUser,
   onClose,
   onNotify,
 }: IssueDetailModalProps) {
@@ -28,16 +38,19 @@ export function IssueDetailModal({
   const [draftTags, setDraftTags] = useState<string | null>(null);
   const [voterName, setVoterName] = useState(() => {
     try {
-      return localStorage.getItem('kvikk-voter') || 'me';
+      return localStorage.getItem('kvikk-voter') || '';
     } catch {
-      return 'me';
+      return '';
     }
   });
+  const effectiveActor = voterName.trim() || currentUser?.name || 'me';
   const [draftTitle, setDraftTitle] = useState<string | null>(null);
   const [draftDesc, setDraftDesc] = useState<string | null>(null);
   const [draftDev, setDraftDev] = useState<string | null>(null);
   const [draftReviewer, setDraftReviewer] = useState<string | null>(null);
   const [draftQa, setDraftQa] = useState<string | null>(null);
+  const [descMode, setDescMode] = useState<'write' | 'preview'>('write');
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ['issue', issueKey],
@@ -97,7 +110,7 @@ export function IssueDetailModal({
 
   const votePokerMut = useMutation({
     mutationFn: (points: number) =>
-      api.castPokerVote(issueKey!, voterName.trim() || 'me', points),
+      api.castPokerVote(issueKey!, effectiveActor, points),
     onSuccess: () => {
       invalidateAll();
       onNotify('Estimate vote recorded');
@@ -139,7 +152,7 @@ export function IssueDetailModal({
 
   const addCommentMut = useMutation({
     mutationFn: (body: string) =>
-      api.addComment(issueKey!, voterName.trim() || 'human', body),
+      api.addComment(issueKey!, effectiveActor, body),
     onSuccess: () => {
       setNewComment('');
       invalidateAll();
@@ -150,6 +163,21 @@ export function IssueDetailModal({
   const deleteCommentMut = useMutation({
     mutationFn: (id: string) => api.deleteComment(id),
     onSuccess: () => invalidateAll(),
+  });
+
+  const deleteIssueMut = useMutation({
+    mutationFn: () => api.deleteIssue(issueKey!),
+    onSuccess: () => {
+      const deletedKey = issueKey;
+      qc.invalidateQueries({ queryKey: ['issues'] });
+      qc.invalidateQueries({ queryKey: ['health'] });
+      qc.invalidateQueries({ queryKey: ['burndown'] });
+      qc.invalidateQueries({ queryKey: ['retro'] });
+      setConfirmDelete(false);
+      onClose();
+      if (deletedKey) onNotify(`Deleted ${deletedKey}`);
+    },
+    onError: (err: Error) => onNotify(err.message),
   });
 
   const handleSaveText = (e: FormEvent) => {
@@ -195,8 +223,46 @@ export function IssueDetailModal({
         setDraftDev(null);
         setDraftReviewer(null);
         setDraftQa(null);
+        setDescMode('write');
+        setConfirmDelete(false);
         onClose();
       }}
+      footer={
+        detail ? (
+          <div className="dialog-foot-spread">
+            {confirmDelete ? (
+              <div className="delete-confirm">
+                <span className="delete-confirm-text">
+                  Delete {detail.issue.key} permanently?
+                </span>
+                <button
+                  type="button"
+                  className="btn-danger"
+                  disabled={deleteIssueMut.isPending}
+                  onClick={() => deleteIssueMut.mutate()}
+                >
+                  Confirm delete
+                </button>
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn-text btn-danger-text"
+                onClick={() => setConfirmDelete(true)}
+              >
+                Delete ticket
+              </button>
+            )}
+          </div>
+        ) : undefined
+      }
     >
       {detailQuery.isLoading || !detail ? (
         <p className="empty-state">Loading ticket details...</p>
@@ -209,6 +275,73 @@ export function IssueDetailModal({
               value={draftTitle ?? detail.issue.title}
               onChange={(e) => setDraftTitle(e.target.value)}
             />
+
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="detail-type">Type</label>
+                <select
+                  id="detail-type"
+                  value={detail.issue.issue_type}
+                  onChange={(e) =>
+                    updateMut.mutate({
+                      issue_type: e.target.value as IssueType,
+                      expected_updated_at: detail.issue.updated_at,
+                    })
+                  }
+                >
+                  <option value="story">Story</option>
+                  <option value="bug">Bug</option>
+                  <option value="task">Task</option>
+                  <option value="epic">Epic</option>
+                </select>
+              </div>
+
+              {detail.issue.issue_type !== 'epic' ? (
+                <div className="field">
+                  <label htmlFor="detail-epic">Epic</label>
+                  <select
+                    id="detail-epic"
+                    value={detail.issue.epic_id ?? ''}
+                    onChange={(e) =>
+                      updateMut.mutate({
+                        epic_id: e.target.value || null,
+                        expected_updated_at: detail.issue.updated_at,
+                      })
+                    }
+                  >
+                    <option value="">No epic</option>
+                    {epics
+                      .filter((ep) => ep.id !== detail.issue.id)
+                      .map((ep) => (
+                        <option key={ep.id} value={ep.id}>
+                          {ep.key} {ep.title}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              ) : null}
+
+              <div className="field">
+                <label htmlFor="detail-sprint">Sprint</label>
+                <select
+                  id="detail-sprint"
+                  value={detail.issue.sprint_id ?? ''}
+                  onChange={(e) =>
+                    updateMut.mutate({
+                      sprint_id: e.target.value || null,
+                      expected_updated_at: detail.issue.updated_at,
+                    })
+                  }
+                >
+                  <option value="">Backlog</option>
+                  {sprints.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
             <div className="field-row">
               <div className="field">
@@ -250,34 +383,20 @@ export function IssueDetailModal({
                   <option value="urgent">Urgent</option>
                 </select>
               </div>
-
-              <div className="field">
-                <label htmlFor="detail-sprint">Sprint</label>
-                <select
-                  id="detail-sprint"
-                  value={detail.issue.sprint_id ?? ''}
-                  onChange={(e) =>
-                    updateMut.mutate({
-                      sprint_id: e.target.value || null,
-                      expected_updated_at: detail.issue.updated_at,
-                    })
-                  }
-                >
-                  <option value="">Backlog</option>
-                  {sprints.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.status})
-                    </option>
-                  ))}
-                </select>
-              </div>
             </div>
+
+            <datalist id="workspace-members">
+              {users.map((u) => (
+                <option key={u.id} value={u.name} />
+              ))}
+            </datalist>
 
             <div className="field-row">
               <div className="field">
                 <label htmlFor="detail-dev">Dev owner</label>
                 <input
                   id="detail-dev"
+                  list="workspace-members"
                   value={draftDev ?? detail.issue.assignee_dev ?? ''}
                   onChange={(e) => setDraftDev(e.target.value)}
                   placeholder="Unassigned"
@@ -287,6 +406,7 @@ export function IssueDetailModal({
                 <label htmlFor="detail-reviewer">Reviewer</label>
                 <input
                   id="detail-reviewer"
+                  list="workspace-members"
                   value={draftReviewer ?? detail.issue.assignee_reviewer ?? ''}
                   onChange={(e) => setDraftReviewer(e.target.value)}
                   placeholder="Unassigned"
@@ -296,6 +416,7 @@ export function IssueDetailModal({
                 <label htmlFor="detail-qa">QA owner</label>
                 <input
                   id="detail-qa"
+                  list="workspace-members"
                   value={draftQa ?? detail.issue.assignee_qa ?? ''}
                   onChange={(e) => setDraftQa(e.target.value)}
                   placeholder="Unassigned"
@@ -311,13 +432,37 @@ export function IssueDetailModal({
               placeholder="backend, bug, perf"
             />
 
-            <label htmlFor="detail-desc">Description (Markdown)</label>
-            <textarea
-              id="detail-desc"
-              value={draftDesc ?? detail.issue.description}
-              onChange={(e) => setDraftDesc(e.target.value)}
-              placeholder="Write acceptance criteria or notes..."
-            />
+            <div className="desc-header">
+              <label htmlFor="detail-desc">Description (Markdown)</label>
+              <div className="mode-toggle" role="tablist" aria-label="Description mode">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={descMode === 'write'}
+                  onClick={() => setDescMode('write')}
+                >
+                  Write
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={descMode === 'preview'}
+                  onClick={() => setDescMode('preview')}
+                >
+                  Preview
+                </button>
+              </div>
+            </div>
+            {descMode === 'write' ? (
+              <textarea
+                id="detail-desc"
+                value={draftDesc ?? detail.issue.description}
+                onChange={(e) => setDraftDesc(e.target.value)}
+                placeholder="Write acceptance criteria or notes..."
+              />
+            ) : (
+              <MarkdownPreview source={draftDesc ?? detail.issue.description} />
+            )}
 
             {(draftTitle !== null ||
               draftDesc !== null ||
@@ -369,13 +514,13 @@ export function IssueDetailModal({
                       // Ignore storage errors
                     }
                   }}
-                  placeholder="Your name"
+                  placeholder={currentUser?.name || 'Your name'}
                   aria-label="Voter name"
                 />
                 <div className="poker-cards" role="group" aria-label="Fibonacci points">
                   {[1, 2, 3, 5, 8, 13].map((pt) => {
                     const mine = detail.poker_votes.find(
-                      (v) => v.voter === (voterName.trim() || 'me'),
+                      (v) => v.voter === effectiveActor,
                     );
                     return (
                       <button
