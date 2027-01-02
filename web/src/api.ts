@@ -290,6 +290,11 @@ export const api = {
       method: 'POST',
     }),
 
+  deleteIssue: (keyOrId: string) =>
+    req<void>(`/api/issues/${encodeURIComponent(keyOrId)}`, {
+      method: 'DELETE',
+    }),
+
   addDod: (keyOrId: string, label: string) =>
     req<DodItem>(`/api/issues/${encodeURIComponent(keyOrId)}/dod`, {
       method: 'POST',

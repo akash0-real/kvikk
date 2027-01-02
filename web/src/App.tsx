@@ -59,6 +59,7 @@ export function App() {
   const [sprintOpen, setSprintOpen] = useState(false);
   const [standupOpen, setStandupOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [filterPriority, setFilterPriority] = useState<string>('');
@@ -251,6 +252,173 @@ export function App() {
     onError: (err: Error) => notify(err.message),
   });
 
+  const quickAddMut = useMutation({
+    mutationFn: ({ status, title }: { status: IssueStatus; title: string }) =>
+      api.createIssue({
+        project_id: projectId,
+        sprint_id: activeSprint?.id ?? null,
+        status,
+        priority: 'medium',
+        title,
+      }),
+    onSuccess: (created) => {
+      qc.invalidateQueries({ queryKey: ['issues', projectId] });
+      notify(`Created ${created.issue.key}`);
+    },
+    onError: (err: Error) => notify(err.message),
+  });
+
+  const loadSampleMut = useMutation({
+    mutationFn: async () => {
+      if (!projectId) return;
+      let sprint = activeSprint;
+      if (!sprint) {
+        const created = await api.createSprint(
+          projectId,
+          'Sprint 1',
+          'Ship v1 telemetry, auth middleware, and SQLite backup',
+        );
+        sprint = await api.startSprint(created.id);
+      }
+
+      const doneTicket = await api.createIssue({
+        project_id: projectId,
+        sprint_id: sprint.id,
+        status: 'done',
+        priority: 'medium',
+        title: 'Checkpoint SQLite WAL cleanly on shutdown',
+        description:
+          'Ensure `PRAGMA wal_checkpoint(TRUNCATE)` runs before the process exits on SIGTERM.',
+        tags: ['storage', 'ops'],
+        assignee_dev: 'maya',
+        dod_labels: [
+          'WAL truncates on SIGTERM',
+          'Integration test passes',
+        ],
+      });
+      for (const item of doneTicket.dod_items) {
+        await api.toggleDod(item.id, true);
+      }
+
+      await api.createIssue({
+        project_id: projectId,
+        sprint_id: sprint.id,
+        status: 'in_review',
+        priority: 'high',
+        title: 'Enforce CSRF origin check on state-changing routes',
+        description: [
+          '## Scope',
+          'Reject cross-origin `POST`, `PATCH`, and `DELETE` requests when auth is enabled.',
+          '',
+          '- Validate `Origin` against `KVIKK_PUBLIC_URL`',
+          '- Allow same-origin requests on `localhost`',
+          '- Reference [OWASP CSRF Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)',
+          '',
+          '```rust',
+          'if origin != expected_origin { return StatusCode::FORBIDDEN; }',
+          '```',
+        ].join('\n'),
+        tags: ['security', 'api'],
+        assignee_dev: 'maya',
+        assignee_reviewer: 'kenji',
+        dod_labels: [
+          'Rejects mismatched Origin header',
+          'Tests cover localhost and HTTPS origins',
+        ],
+      });
+
+      await api.createIssue({
+        project_id: projectId,
+        sprint_id: sprint.id,
+        status: 'in_progress',
+        priority: 'high',
+        title: 'Stream SSE updates on sprint rollover',
+        description:
+          'Broadcast an event when unfinished tickets roll back to the backlog so open tabs refresh immediately.',
+        tags: ['realtime'],
+        assignee_dev: 'devon',
+        dod_labels: [
+          'Reconnects after server restart',
+          'No duplicate ticket rows',
+        ],
+      });
+
+      await api.createIssue({
+        project_id: projectId,
+        sprint_id: sprint.id,
+        status: 'todo',
+        priority: 'medium',
+        title: 'Add keyboard shortcut sheet and column quick-add',
+        description:
+          'Make every view reachable from the keyboard and let users capture cards straight into any column.',
+        tags: ['web', 'ux'],
+        dod_labels: [
+          'Shortcut dialog opens on ?',
+          'Typecheck and Vite build pass',
+        ],
+      });
+
+      await api.createIssue({
+        project_id: projectId,
+        sprint_id: null,
+        status: 'todo',
+        priority: 'low',
+        title: 'Export sprint burndown table as CSV',
+        description: 'Add a one-click CSV download beside the burndown chart.',
+        tags: ['reporting'],
+      });
+
+      await api.createIssue({
+        project_id: projectId,
+        sprint_id: null,
+        status: 'triage',
+        priority: 'urgent',
+        title: 'Agent report: slow search query on 5k issues',
+        description:
+          'Full-table `LIKE` scan on description takes 180ms at 5,000 rows. Evaluate FTS5 index.',
+        tags: ['perf', 'sqlite'],
+      });
+
+      await api.createIssue({
+        project_id: projectId,
+        sprint_id: null,
+        status: 'triage',
+        priority: 'medium',
+        title: 'Map OIDC group claims to workspace roles',
+        description: 'Allow read-only viewers alongside editors via OIDC claims.',
+        tags: ['auth'],
+      });
+
+      await api.createRetro({
+        project_id: projectId,
+        sprint_id: sprint.id,
+        column_kind: 'went_well',
+        body: 'Single-binary SQLite setup cut local onboarding to under 30 seconds.',
+      });
+      await api.createRetro({
+        project_id: projectId,
+        sprint_id: sprint.id,
+        column_kind: 'needs_work',
+        body: 'Review queue backed up on Friday afternoon before release.',
+      });
+      await api.createRetro({
+        project_id: projectId,
+        sprint_id: sprint.id,
+        column_kind: 'action_item',
+        body: 'Cap In review column to 3 tickets per engineer.',
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sprints', projectId] });
+      qc.invalidateQueries({ queryKey: ['issues', projectId] });
+      qc.invalidateQueries({ queryKey: ['retro'] });
+      qc.invalidateQueries({ queryKey: ['health'] });
+      qc.invalidateQueries({ queryKey: ['burndown'] });
+      notify('Loaded sample sprint');
+    },
+    onError: (err: Error) => notify(err.message),
+  });
+
   const moveIssueMut = useMutation({
     mutationFn: (args: {
       key: string;
@@ -368,6 +536,16 @@ export function App() {
         return;
       }
 
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+        return;
+      }
+
+      if (shortcutsOpen) {
+        return;
+      }
+
       if (e.key.toLowerCase() === 'c') {
         e.preventDefault();
         setCreateStatus(tab === 'triage' ? 'triage' : 'todo');
@@ -425,6 +603,7 @@ export function App() {
     projectOpen,
     quickUpdateMut,
     searchOpen,
+    shortcutsOpen,
     sprintOpen,
     standupOpen,
     tab,
@@ -727,11 +906,33 @@ export function App() {
       ) : null}
 
       <main className="workspace-main">
+        {projectId && !issuesQuery.isLoading && allIssues.length === 0 ? (
+          <div className="sample-banner">
+            <div className="sample-banner-copy">
+              <strong>This project has no tickets yet.</strong>
+              <span>
+                Load a sample sprint to test Board, Definition of done, Triage, Retro, and Health views right away.
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={loadSampleMut.isPending}
+              onClick={() => loadSampleMut.mutate()}
+            >
+              {loadSampleMut.isPending ? 'Loading sample...' : 'Load sample sprint'}
+            </button>
+          </div>
+        ) : null}
+
         {tab === 'board' ? (
           <BoardView
             issues={boardIssues}
             onSelectIssue={setActiveIssueKey}
             onMoveIssue={(args) => moveIssueMut.mutate(args)}
+            onQuickAdd={(status, quickTitle) =>
+              quickAddMut.mutate({ status, title: quickTitle })
+            }
           />
         ) : null}
 
@@ -1236,6 +1437,56 @@ export function App() {
         </div>
       </ModalDialog>
 
+      {/* Keyboard Shortcuts Modal */}
+      <ModalDialog
+        open={shortcutsOpen}
+        title="Keyboard shortcuts"
+        onClose={() => setShortcutsOpen(false)}
+      >
+        <div className="shortcut-grid">
+          <div className="shortcut-row">
+            <span className="shortcut-keys">
+              <kbd className="shortcut-key">C</kbd>
+            </span>
+            <span>New ticket</span>
+          </div>
+          <div className="shortcut-row">
+            <span className="shortcut-keys">
+              <kbd className="shortcut-key">/</kbd>
+              <kbd className="shortcut-key">Cmd+K</kbd>
+            </span>
+            <span>Search tickets</span>
+          </div>
+          <div className="shortcut-row">
+            <span className="shortcut-keys">
+              <kbd className="shortcut-key">1</kbd>
+              <kbd className="shortcut-key">5</kbd>
+            </span>
+            <span>Switch views (Board, Backlog, Triage, Retro, Health)</span>
+          </div>
+          <div className="shortcut-row">
+            <span className="shortcut-keys">
+              <kbd className="shortcut-key">J</kbd>
+              <kbd className="shortcut-key">K</kbd>
+            </span>
+            <span>Move triage selection down or up</span>
+          </div>
+          <div className="shortcut-row">
+            <span className="shortcut-keys">
+              <kbd className="shortcut-key">A</kbd>
+              <kbd className="shortcut-key">D</kbd>
+            </span>
+            <span>Accept or decline selected triage ticket</span>
+          </div>
+          <div className="shortcut-row">
+            <span className="shortcut-keys">
+              <kbd className="shortcut-key">?</kbd>
+            </span>
+            <span>Toggle keyboard shortcuts</span>
+          </div>
+        </div>
+      </ModalDialog>
+
       <IssueDetailModal
         issueKey={activeIssueKey}
         sprints={sprintsQuery.data ?? []}
@@ -1250,7 +1501,16 @@ export function App() {
       ) : null}
 
       <footer className="statusbar">
-        <span>C new ticket · / search · 1 board · 2 backlog · 3 triage · 4 retro · 5 health</span>
+        <span className="statusbar-left">
+          C new ticket · / search · 1-5 views ·{' '}
+          <button
+            type="button"
+            className="statusbar-btn"
+            onClick={() => setShortcutsOpen(true)}
+          >
+            ? shortcuts
+          </button>
+        </span>
         <span>
           SQLite WAL · {sseConnected ? 'SSE live' : 'SSE reconnecting'} · MCP /mcp ·{' '}
           <a href="/api/export" download="kvikk-export.json" style={{ color: 'inherit' }}>

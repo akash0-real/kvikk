@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   draggable,
   dropTargetForElements,
@@ -22,12 +22,14 @@ interface BoardViewProps {
     after_issue_id?: string | null;
     expected_updated_at: number;
   }) => void;
+  onQuickAdd: (status: IssueStatus, title: string) => void;
 }
 
 export function BoardView({
   issues,
   onSelectIssue,
   onMoveIssue,
+  onQuickAdd,
 }: BoardViewProps) {
   return (
     <div className="board-grid">
@@ -41,6 +43,7 @@ export function BoardView({
             issues={colIssues}
             onSelectIssue={onSelectIssue}
             onMoveIssue={onMoveIssue}
+            onQuickAdd={onQuickAdd}
           />
         );
       })}
@@ -54,6 +57,7 @@ interface BoardColumnProps {
   issues: Issue[];
   onSelectIssue: (key: string) => void;
   onMoveIssue: BoardViewProps['onMoveIssue'];
+  onQuickAdd: (status: IssueStatus, title: string) => void;
 }
 
 function BoardColumn({
@@ -62,9 +66,21 @@ function BoardColumn({
   issues,
   onSelectIssue,
   onMoveIssue,
+  onQuickAdd,
 }: BoardColumnProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [isOver, setIsOver] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [quickTitle, setQuickTitle] = useState('');
+
+  const handleQuickSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickTitle.trim();
+    if (!trimmed) return;
+    onQuickAdd(status, trimmed);
+    setQuickTitle('');
+    setAdding(false);
+  };
 
   useEffect(() => {
     const el = ref.current;
@@ -127,6 +143,49 @@ function BoardColumn({
             }}
           />
         ))}
+      </div>
+
+      <div className="column-foot">
+        {adding ? (
+          <form onSubmit={handleQuickSubmit} className="quick-add-form">
+            <input
+              autoFocus
+              value={quickTitle}
+              onChange={(e) => setQuickTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setAdding(false);
+                  setQuickTitle('');
+                }
+              }}
+              placeholder={`Add to ${label}...`}
+              aria-label={`New ticket in ${label}`}
+            />
+            <div className="quick-add-actions">
+              <button type="submit" className="btn-primary">
+                Add
+              </button>
+              <button
+                type="button"
+                className="btn-text"
+                onClick={() => {
+                  setAdding(false);
+                  setQuickTitle('');
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : (
+          <button
+            type="button"
+            className="column-add-btn"
+            onClick={() => setAdding(true)}
+          >
+            + Add ticket
+          </button>
+        )}
       </div>
     </section>
   );
