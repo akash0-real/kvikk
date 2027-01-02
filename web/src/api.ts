@@ -1,3 +1,5 @@
+export type IssueType = 'story' | 'bug' | 'task' | 'epic';
+
 export type IssueStatus =
   | 'triage'
   | 'todo'
@@ -43,6 +45,8 @@ export interface Issue {
   id: string;
   project_id: string;
   key: string;
+  issue_type: IssueType;
+  epic_id: string | null;
   parent_id: string | null;
   sprint_id: string | null;
   status: IssueStatus;
@@ -175,6 +179,39 @@ export interface FlowHealth {
   aging_wip: AgingWipItem[];
 }
 
+export interface User {
+  id: string;
+  provider: string;
+  subject: string;
+  email: string | null;
+  name: string;
+  role: string;
+  created_at: number;
+}
+
+export interface ApiTokenInfo {
+  id: string;
+  name: string;
+  prefix: string;
+  created_at: number;
+}
+
+export interface CreatedApiToken {
+  info: ApiTokenInfo;
+  plaintext: string;
+}
+
+export interface AuthStatus {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  has_users: boolean;
+  password_enabled: boolean;
+  token_enabled: boolean;
+  github_enabled: boolean;
+  oidc_enabled: boolean;
+  user: User | null;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
@@ -195,22 +232,63 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ key, name }),
     }),
+  updateProject: (projectId: string, name: string) =>
+    req<Project>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteProject: (projectId: string) =>
+    req<void>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE',
+    }),
 
   listSprints: (projectId: string) =>
     req<Sprint[]>(`/api/projects/${encodeURIComponent(projectId)}/sprints`),
-  createSprint: (project_id: string, name: string, goal: string) =>
+  createSprint: (
+    project_id: string,
+    name: string,
+    goal: string,
+    start_date?: string | null,
+    end_date?: string | null,
+  ) =>
     req<Sprint>('/api/sprints', {
       method: 'POST',
-      body: JSON.stringify({ project_id, name, goal }),
+      body: JSON.stringify({
+        project_id,
+        name,
+        goal,
+        start_date: start_date || null,
+        end_date: end_date || null,
+      }),
+    }),
+  updateSprint: (
+    sprintId: string,
+    body: {
+      name?: string;
+      goal?: string;
+      start_date?: string | null;
+      end_date?: string | null;
+    },
+  ) =>
+    req<Sprint>(`/api/sprints/${encodeURIComponent(sprintId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteSprint: (sprintId: string) =>
+    req<void>(`/api/sprints/${encodeURIComponent(sprintId)}`, {
+      method: 'DELETE',
     }),
   startSprint: (sprintId: string) =>
     req<Sprint>(`/api/sprints/${encodeURIComponent(sprintId)}/start`, {
       method: 'POST',
     }),
-  completeSprint: (sprintId: string) =>
+  completeSprint: (sprintId: string, next_sprint_id?: string | null) =>
     req<{ rolled_over: number }>(
       `/api/sprints/${encodeURIComponent(sprintId)}/complete`,
-      { method: 'POST', body: JSON.stringify({}) },
+      {
+        method: 'POST',
+        body: JSON.stringify({ next_sprint_id: next_sprint_id || null }),
+      },
     ),
 
   listIssues: (params: {
@@ -233,6 +311,8 @@ export const api = {
 
   createIssue: (body: {
     project_id: string;
+    issue_type?: IssueType;
+    epic_id?: string | null;
     parent_id?: string | null;
     sprint_id?: string | null;
     status?: IssueStatus;
@@ -255,6 +335,8 @@ export const api = {
     body: {
       title?: string;
       description?: string;
+      issue_type?: IssueType;
+      epic_id?: string | null;
       status?: IssueStatus;
       priority?: IssuePriority;
       sprint_id?: string | null;
@@ -398,17 +480,21 @@ export const api = {
       method: 'DELETE',
     }),
 
-  authStatus: () =>
-    req<{
-      auth_enabled: boolean;
-      authenticated: boolean;
-      token_enabled: boolean;
-      github_enabled: boolean;
-      oidc_enabled: boolean;
-      user: { id: string; name: string; email: string | null; provider: string } | null;
-    }>('/api/auth/status'),
+  authStatus: () => req<AuthStatus>('/api/auth/status'),
 
-  authLogin: (token: string) =>
+  authRegister: (name: string, email: string, password: string) =>
+    req<{ authenticated: boolean; user: User }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ name, email, password }),
+    }),
+
+  authLoginPassword: (email: string, password: string) =>
+    req<{ authenticated: boolean; user: User }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+
+  authLoginToken: (token: string) =>
     req<{ authenticated: boolean }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ token }),
@@ -416,4 +502,19 @@ export const api = {
 
   authLogout: () =>
     req<{ authenticated: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  listUsers: () => req<User[]>('/api/users'),
+
+  listApiTokens: () => req<ApiTokenInfo[]>('/api/auth/tokens'),
+
+  createApiToken: (name: string) =>
+    req<CreatedApiToken>('/api/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  revokeApiToken: (tokenId: string) =>
+    req<void>(`/api/auth/tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'DELETE',
+    }),
 };

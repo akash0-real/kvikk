@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, type IssuePriority, type IssueStatus } from './api';
+import {
+  api,
+  type IssuePriority,
+  type IssueStatus,
+  type IssueType,
+} from './api';
+import { AuthScreen } from './components/AuthScreen';
+import { BacklogSprintView } from './components/BacklogSprintView';
 import { BoardView } from './components/BoardView';
 import { HealthView } from './components/HealthView';
 import { IssueDetailModal } from './components/IssueDetailModal';
 import { ModalDialog } from './components/ModalDialog';
 import { RetroView } from './components/RetroView';
+import { TeamView } from './components/TeamView';
 
-type WorkspaceTab = 'board' | 'backlog' | 'triage' | 'retro' | 'health';
+type WorkspaceTab = 'backlog' | 'board' | 'triage' | 'retro' | 'health' | 'team';
 
 function useColorSchemeToggle() {
   const getResolved = () => {
@@ -52,7 +60,8 @@ export function App() {
   const { scheme, toggle: toggleTheme } = useColorSchemeToggle();
 
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
-  const [tab, setTab] = useState<WorkspaceTab>('board');
+  const [tab, setTab] = useState<WorkspaceTab>('backlog');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activeIssueKey, setActiveIssueKey] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [projectOpen, setProjectOpen] = useState(false);
@@ -65,7 +74,6 @@ export function App() {
   const [filterPriority, setFilterPriority] = useState<string>('');
   const [filterTag, setFilterTag] = useState<string>('');
   const [filterOwner, setFilterOwner] = useState<string>('');
-  const [loginToken, setLoginToken] = useState('');
   const [triageCursor, setTriageCursor] = useState(0);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -77,11 +85,14 @@ export function App() {
   // Create ticket form state
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
+  const [issueType, setIssueType] = useState<IssueType>('story');
+  const [createEpicId, setCreateEpicId] = useState('');
+  const [createSprintId, setCreateSprintId] = useState('');
   const [priority, setPriority] = useState<IssuePriority>('medium');
   const [createStatus, setCreateStatus] = useState<IssueStatus>('todo');
   const [dodText, setDodText] = useState('');
 
-  // Create sprint form state
+  // Quick start sprint form state
   const [sprintName, setSprintName] = useState('');
   const [sprintGoal, setSprintGoal] = useState('');
 
@@ -98,26 +109,29 @@ export function App() {
     retry: false,
   });
 
-  const loginMut = useMutation({
-    mutationFn: () => api.authLogin(loginToken),
-    onSuccess: () => {
-      setLoginToken('');
-      qc.invalidateQueries({ queryKey: ['auth-status'] });
-      qc.invalidateQueries({ queryKey: ['projects'] });
-    },
-    onError: (err: Error) => notify(err.message),
-  });
-
   const logoutMut = useMutation({
     mutationFn: api.authLogout,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['auth-status'] }),
+    onSuccess: () => {
+      qc.clear();
+      qc.invalidateQueries({ queryKey: ['auth-status'] });
+    },
   });
 
-  const isAuthed = authQuery.data?.authenticated ?? true;
+  const isAuthed = Boolean(
+    authQuery.data &&
+      (!authQuery.data.auth_enabled || authQuery.data.authenticated),
+  );
+  const currentUser = authQuery.data?.user ?? null;
 
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
+    enabled: isAuthed,
+  });
+
+  const usersQuery = useQuery({
+    queryKey: ['users'],
+    queryFn: api.listUsers,
     enabled: isAuthed,
   });
 
@@ -127,7 +141,7 @@ export function App() {
   const sprintsQuery = useQuery({
     queryKey: ['sprints', projectId],
     queryFn: () => api.listSprints(projectId),
-    enabled: Boolean(projectId),
+    enabled: isAuthed && Boolean(projectId),
   });
 
   const activeSprint = useMemo(
@@ -135,14 +149,23 @@ export function App() {
     [sprintsQuery.data],
   );
 
+  const openSprints = useMemo(
+    () =>
+      (sprintsQuery.data ?? []).filter(
+        (s) => s.status === 'active' || s.status === 'planned',
+      ),
+    [sprintsQuery.data],
+  );
+
   const issuesQuery = useQuery({
     queryKey: ['issues', projectId],
     queryFn: () => api.listIssues({ project_id: projectId }),
-    enabled: Boolean(projectId),
+    enabled: isAuthed && Boolean(projectId),
   });
 
   // Live SSE sync for instant multi-tab and HTTP MCP updates
   useEffect(() => {
+    if (!isAuthed) return;
     const es = new EventSource('/api/events');
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
@@ -156,7 +179,7 @@ export function App() {
       qc.invalidateQueries({ queryKey: ['burndown'] });
     });
     return () => es.close();
-  }, [qc]);
+  }, [isAuthed, qc]);
 
   const createProjectMut = useMutation({
     mutationFn: () => api.createProject(projKey.trim(), projName.trim()),
@@ -174,16 +197,29 @@ export function App() {
   const searchQuery = useQuery({
     queryKey: ['search', projectId, searchText],
     queryFn: () => api.listIssues({ project_id: projectId, q: searchText }),
-    enabled: Boolean(projectId) && searchOpen,
+    enabled: isAuthed && Boolean(projectId) && searchOpen,
   });
 
   const standupQuery = useQuery({
     queryKey: ['standup', projectId],
     queryFn: () => api.projectStandup(projectId, 24),
-    enabled: Boolean(projectId) && standupOpen,
+    enabled: isAuthed && Boolean(projectId) && standupOpen,
   });
 
   const allIssues = issuesQuery.data ?? [];
+  const epics = useMemo(
+    () =>
+      allIssues.filter(
+        (i) => i.issue_type === 'epic' && i.status !== 'declined',
+      ),
+    [allIssues],
+  );
+  const epicTitles = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ep of epics) map.set(ep.id, ep.title);
+    return map;
+  }, [epics]);
+
   const availableTags = useMemo(() => {
     const set = new Set<string>();
     for (const i of allIssues) {
@@ -214,24 +250,38 @@ export function App() {
     [filterOwner, filterPriority, filterTag],
   );
 
+  const planningIssues = useMemo(
+    () =>
+      allIssues.filter(
+        (i) => i.issue_type === 'epic' || matchesFilters(i),
+      ),
+    [allIssues, matchesFilters],
+  );
+
   const triageIssues = useMemo(
     () => allIssues.filter((i) => i.status === 'triage' && !i.parent_id),
     [allIssues],
   );
-  const backlogIssues = useMemo(
+  const backlogCount = useMemo(
     () =>
       allIssues.filter(
         (i) =>
+          i.issue_type !== 'epic' &&
           i.status !== 'triage' &&
+          i.status !== 'declined' &&
           !i.sprint_id &&
-          !i.parent_id &&
-          matchesFilters(i),
-      ),
-    [allIssues, matchesFilters],
+          !i.parent_id,
+      ).length,
+    [allIssues],
   );
   const boardIssues = useMemo(() => {
     const nonTriage = allIssues.filter(
-      (i) => i.status !== 'triage' && !i.parent_id && matchesFilters(i),
+      (i) =>
+        i.issue_type !== 'epic' &&
+        i.status !== 'triage' &&
+        i.status !== 'declined' &&
+        !i.parent_id &&
+        matchesFilters(i),
     );
     if (activeSprint) {
       return nonTriage.filter((i) => i.sprint_id === activeSprint.id);
@@ -246,6 +296,8 @@ export function App() {
       setTitle('');
       setDesc('');
       setDodText('');
+      setCreateEpicId('');
+      setCreateSprintId('');
       setCreateOpen(false);
       notify(`Created ${created.issue.key}`);
     },
@@ -257,6 +309,7 @@ export function App() {
       api.createIssue({
         project_id: projectId,
         sprint_id: activeSprint?.id ?? null,
+        issue_type: 'task',
         status,
         priority: 'medium',
         title,
@@ -272,37 +325,63 @@ export function App() {
     mutationFn: async () => {
       if (!projectId) return;
       let sprint = activeSprint;
+      const today = new Date().toISOString().slice(0, 10);
+      const twoWeeks = new Date(Date.now() + 14 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
       if (!sprint) {
         const created = await api.createSprint(
           projectId,
           'Sprint 1',
-          'Ship v1 telemetry, auth middleware, and SQLite backup',
+          'Ship auth, SQLite WAL backups, and live sprint telemetry',
+          today,
+          twoWeeks,
         );
         sprint = await api.startSprint(created.id);
       }
 
+      const nextSprint = await api.createSprint(
+        projectId,
+        'Sprint 2',
+        'Expand MCP agent workflows and CSV burndown exports',
+      );
+
+      const coreEpic = await api.createIssue({
+        project_id: projectId,
+        issue_type: 'epic',
+        status: 'in_progress',
+        priority: 'high',
+        title: 'Core Platform & Security',
+        description: 'Foundational storage, authentication, and realtime sync.',
+      });
+
       const doneTicket = await api.createIssue({
         project_id: projectId,
         sprint_id: sprint.id,
+        epic_id: coreEpic.issue.id,
+        issue_type: 'task',
         status: 'done',
         priority: 'medium',
         title: 'Checkpoint SQLite WAL cleanly on shutdown',
         description:
           'Ensure `PRAGMA wal_checkpoint(TRUNCATE)` runs before the process exits on SIGTERM.',
         tags: ['storage', 'ops'],
-        assignee_dev: 'maya',
+        assignee_dev: currentUser?.name ?? 'maya',
         dod_labels: [
           'WAL truncates on SIGTERM',
           'Integration test passes',
         ],
       });
+      await api.setPokerState(doneTicket.issue.key, { apply_points: 3 });
       for (const item of doneTicket.dod_items) {
         await api.toggleDod(item.id, true);
       }
 
-      await api.createIssue({
+      const reviewTicket = await api.createIssue({
         project_id: projectId,
         sprint_id: sprint.id,
+        epic_id: coreEpic.issue.id,
+        issue_type: 'story',
         status: 'in_review',
         priority: 'high',
         title: 'Enforce CSRF origin check on state-changing routes',
@@ -319,17 +398,20 @@ export function App() {
           '```',
         ].join('\n'),
         tags: ['security', 'api'],
-        assignee_dev: 'maya',
+        assignee_dev: currentUser?.name ?? 'maya',
         assignee_reviewer: 'kenji',
         dod_labels: [
           'Rejects mismatched Origin header',
           'Tests cover localhost and HTTPS origins',
         ],
       });
+      await api.setPokerState(reviewTicket.issue.key, { apply_points: 5 });
 
-      await api.createIssue({
+      const progressTicket = await api.createIssue({
         project_id: projectId,
         sprint_id: sprint.id,
+        epic_id: coreEpic.issue.id,
+        issue_type: 'story',
         status: 'in_progress',
         priority: 'high',
         title: 'Stream SSE updates on sprint rollover',
@@ -342,35 +424,54 @@ export function App() {
           'No duplicate ticket rows',
         ],
       });
+      await api.setPokerState(progressTicket.issue.key, { apply_points: 3 });
 
-      await api.createIssue({
+      const todoTicket = await api.createIssue({
         project_id: projectId,
         sprint_id: sprint.id,
+        issue_type: 'bug',
         status: 'todo',
         priority: 'medium',
-        title: 'Add keyboard shortcut sheet and column quick-add',
+        title: 'Prevent duplicate column quick-add on rapid Enter press',
         description:
-          'Make every view reachable from the keyboard and let users capture cards straight into any column.',
+          'Disable submit while the mutation is in flight so double taps never create twin cards.',
         tags: ['web', 'ux'],
         dod_labels: [
-          'Shortcut dialog opens on ?',
+          'Rapid Enter creates one ticket',
           'Typecheck and Vite build pass',
         ],
       });
+      await api.setPokerState(todoTicket.issue.key, { apply_points: 2 });
 
-      await api.createIssue({
+      const plannedTicket = await api.createIssue({
         project_id: projectId,
-        sprint_id: null,
+        sprint_id: nextSprint.id,
+        epic_id: coreEpic.issue.id,
+        issue_type: 'story',
         status: 'todo',
-        priority: 'low',
+        priority: 'medium',
         title: 'Export sprint burndown table as CSV',
         description: 'Add a one-click CSV download beside the burndown chart.',
         tags: ['reporting'],
       });
+      await api.setPokerState(plannedTicket.issue.key, { apply_points: 5 });
+
+      const backlogTicket = await api.createIssue({
+        project_id: projectId,
+        sprint_id: null,
+        issue_type: 'task',
+        status: 'todo',
+        priority: 'low',
+        title: 'Document systemd hardening profile for Linux VPS',
+        description: 'Add copy-paste unit file with DynamicUser and StateDirectory.',
+        tags: ['ops', 'docs'],
+      });
+      await api.setPokerState(backlogTicket.issue.key, { apply_points: 2 });
 
       await api.createIssue({
         project_id: projectId,
         sprint_id: null,
+        issue_type: 'bug',
         status: 'triage',
         priority: 'urgent',
         title: 'Agent report: slow search query on 5k issues',
@@ -382,6 +483,7 @@ export function App() {
       await api.createIssue({
         project_id: projectId,
         sprint_id: null,
+        issue_type: 'story',
         status: 'triage',
         priority: 'medium',
         title: 'Map OIDC group claims to workspace roles',
@@ -507,8 +609,9 @@ export function App() {
     },
   });
 
-  // Global keyboard shortcuts (C create, Cmd/Ctrl+K search, 1/2/3 tabs, J/K + A/D triage)
+  // Global keyboard shortcuts (C create, Cmd/Ctrl+K search, 1-6 views, J/K + A/D triage)
   useEffect(() => {
+    if (!isAuthed) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const typing =
@@ -549,20 +652,23 @@ export function App() {
       if (e.key.toLowerCase() === 'c') {
         e.preventDefault();
         setCreateStatus(tab === 'triage' ? 'triage' : 'todo');
+        setCreateSprintId(tab === 'board' && activeSprint ? activeSprint.id : '');
         setCreateOpen(true);
       } else if (e.key === '/') {
         e.preventDefault();
         setSearchOpen(true);
       } else if (e.key === '1') {
-        setTab('board');
-      } else if (e.key === '2') {
         setTab('backlog');
+      } else if (e.key === '2') {
+        setTab('board');
       } else if (e.key === '3') {
         setTab('triage');
       } else if (e.key === '4') {
         setTab('retro');
       } else if (e.key === '5') {
         setTab('health');
+      } else if (e.key === '6') {
+        setTab('team');
       } else if (tab === 'triage' && triageIssues.length > 0) {
         const clamped = Math.min(triageCursor, triageIssues.length - 1);
         const current = triageIssues[clamped];
@@ -599,6 +705,7 @@ export function App() {
     activeIssueKey,
     activeSprint,
     createOpen,
+    isAuthed,
     notify,
     projectOpen,
     quickUpdateMut,
@@ -620,7 +727,12 @@ export function App() {
       .filter(Boolean);
     createIssueMut.mutate({
       project_id: projectId,
-      sprint_id: createStatus === 'triage' ? null : (activeSprint?.id ?? null),
+      sprint_id:
+        createStatus === 'triage' || issueType === 'epic'
+          ? null
+          : createSprintId || null,
+      epic_id: issueType === 'epic' ? null : createEpicId || null,
+      issue_type: issueType,
       status: createStatus,
       priority,
       title: title.trim(),
@@ -629,76 +741,64 @@ export function App() {
     });
   };
 
-  if (authQuery.data?.auth_enabled && !authQuery.data.authenticated) {
+  if (authQuery.isLoading) {
     return (
-      <div className="login-shell">
-        <div className="login-box">
-          <div className="login-head">
-            <img src="/icon.svg" alt="" className="brand-mark" />
-            <h1>Kvikk</h1>
-          </div>
-
-          {authQuery.data.github_enabled ? (
-            <a href="/api/auth/github" className="btn-primary" style={{ textAlign: 'center', lineHeight: '32px', textDecoration: 'none' }}>
-              Sign in with GitHub
-            </a>
-          ) : null}
-
-          {authQuery.data.oidc_enabled ? (
-            <a href="/api/auth/oidc" className="btn-ghost" style={{ textAlign: 'center', lineHeight: '32px', textDecoration: 'none' }}>
-              Sign in with SSO (OIDC)
-            </a>
-          ) : null}
-
-          {authQuery.data.token_enabled ? (
-            <form
-              className="field"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (loginToken.trim()) loginMut.mutate();
-              }}
-            >
-              <label htmlFor="kvikk-token">Workspace access token</label>
-              <input
-                id="kvikk-token"
-                type="password"
-                autoFocus
-                required
-                value={loginToken}
-                onChange={(e) => setLoginToken(e.target.value)}
-                placeholder="Enter KVIKK_API_TOKEN"
-              />
-              <button
-                type="submit"
-                className="btn-primary"
-                disabled={loginMut.isPending}
-              >
-                Unlock with token
-              </button>
-            </form>
-          ) : null}
-        </div>
-        {toast ? (
-          <div className="toast" role="status" aria-live="polite">
-            {toast}
-          </div>
-        ) : null}
+      <div className="auth-loading">
+        <img src="/icon.svg" alt="" className="brand-mark" />
+        <span className="issue-key">Checking session...</span>
       </div>
     );
   }
 
-  return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <a href="/" className="brand" onClick={(e) => { e.preventDefault(); setTab('board'); }}>
-            <img src="/icon.svg" alt="" className="brand-mark" />
-            Kvikk
-          </a>
+  if (authQuery.data?.auth_enabled && !authQuery.data.authenticated) {
+    return <AuthScreen status={authQuery.data} />;
+  }
 
+  const selectTab = (next: WorkspaceTab) => {
+    setTab(next);
+    setSidebarOpen(false);
+  };
+
+  return (
+    <div className="workspace-shell">
+      {sidebarOpen ? (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      ) : null}
+
+      <aside
+        className={`sidebar ${sidebarOpen ? 'is-open' : ''}`}
+        aria-label="Workspace navigation"
+      >
+        <div className="sidebar-head">
+          <a
+            href="/"
+            className="sidebar-brand"
+            onClick={(e) => {
+              e.preventDefault();
+              selectTab('backlog');
+            }}
+          >
+            <img src="/icon.svg" alt="" className="brand-mark" />
+            <span>KVIKK</span>
+          </a>
+          <button
+            type="button"
+            className="btn-text mobile-close-btn"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close navigation"
+          >
+            Close
+          </button>
+        </div>
+
+        <div className="sidebar-project">
+          <label htmlFor="sidebar-project-select">Project</label>
           <select
-            className="project-select"
-            aria-label="Select project"
+            id="sidebar-project-select"
             value={projectId}
             onChange={(e) => {
               if (e.target.value === '__new__') {
@@ -715,70 +815,72 @@ export function App() {
             ))}
             <option value="__new__">+ New project</option>
           </select>
-
-          <div className="segmented" role="tablist" aria-label="Workspace views">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'board'}
-              onClick={() => setTab('board')}
-            >
-              Board <span className="count-num">{boardIssues.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'backlog'}
-              onClick={() => setTab('backlog')}
-            >
-              Backlog <span className="count-num">{backlogIssues.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'triage'}
-              onClick={() => setTab('triage')}
-            >
-              Triage <span className="count-num">{triageIssues.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'retro'}
-              onClick={() => setTab('retro')}
-            >
-              Retro
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'health'}
-              onClick={() => setTab('health')}
-            >
-              Health
-            </button>
-          </div>
         </div>
 
-        <div className="topbar-right">
+        <nav className="sidebar-nav" aria-label="Views">
           <button
             type="button"
-            className="btn-ghost"
-            onClick={() => setSearchOpen(true)}
+            className="nav-item"
+            aria-current={tab === 'backlog' ? 'page' : undefined}
+            onClick={() => selectTab('backlog')}
           >
-            Search<span className="kbd">⌘K</span>
+            <span>Backlog &amp; Sprints</span>
+            <span className="count-num">{backlogCount}</span>
           </button>
           <button
             type="button"
-            className="btn-ghost"
-            onClick={toggleTheme}
-            aria-label={`Switch to ${scheme === 'dark' ? 'light' : 'dark'} theme`}
+            className="nav-item"
+            aria-current={tab === 'board' ? 'page' : undefined}
+            onClick={() => selectTab('board')}
           >
-            {scheme === 'dark' ? 'Light' : 'Dark'}
+            <span>Active Board</span>
+            <span className="count-num">{boardIssues.length}</span>
           </button>
-          {authQuery.data?.user ? (
-            <span className="issue-key">{authQuery.data.user.name}</span>
-          ) : null}
+          <button
+            type="button"
+            className="nav-item"
+            aria-current={tab === 'triage' ? 'page' : undefined}
+            onClick={() => selectTab('triage')}
+          >
+            <span>Triage Inbox</span>
+            <span className="count-num">{triageIssues.length}</span>
+          </button>
+          <button
+            type="button"
+            className="nav-item"
+            aria-current={tab === 'retro' ? 'page' : undefined}
+            onClick={() => selectTab('retro')}
+          >
+            <span>Retrospective</span>
+          </button>
+          <button
+            type="button"
+            className="nav-item"
+            aria-current={tab === 'health' ? 'page' : undefined}
+            onClick={() => selectTab('health')}
+          >
+            <span>Flow Health</span>
+          </button>
+          <button
+            type="button"
+            className="nav-item"
+            aria-current={tab === 'team' ? 'page' : undefined}
+            onClick={() => selectTab('team')}
+          >
+            <span>Team &amp; Tokens</span>
+            <span className="count-num">{usersQuery.data?.length ?? 0}</span>
+          </button>
+        </nav>
+
+        <div className="sidebar-foot">
+          <div className="sidebar-user">
+            <span className="sidebar-user-name">
+              {currentUser?.name ?? 'Local mode'}
+            </span>
+            <span className="issue-key">
+              {currentUser ? currentUser.role : 'no-auth'}
+            </span>
+          </div>
           {authQuery.data?.auth_enabled ? (
             <button
               type="button"
@@ -788,228 +890,312 @@ export function App() {
               Sign out
             </button>
           ) : null}
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => {
-              setCreateStatus(tab === 'triage' ? 'triage' : 'todo');
-              setCreateOpen(true);
-            }}
-          >
-            New ticket<span className="kbd">C</span>
-          </button>
         </div>
-      </header>
+      </aside>
 
-      <div className="subbar">
-        <div>
-          <h1 className="subbar-title">
-            {tab === 'board'
-              ? activeSprint
-                ? activeSprint.name
-                : 'Active board'
-              : tab === 'backlog'
-                ? 'Backlog'
-                : tab === 'triage'
-                  ? 'Triage inbox'
-                  : tab === 'retro'
-                    ? 'Sprint retrospective'
-                    : 'Flow health'}
-            {tab === 'board' && activeSprint?.goal ? (
-              <span className="subbar-meta">{activeSprint.goal}</span>
-            ) : null}
-            {tab === 'triage' ? (
-              <span className="subbar-meta">
-                Press J/K to navigate, A to accept, D to decline
-              </span>
-            ) : null}
-          </h1>
-        </div>
-
-        <div className="subbar-actions">
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => setStandupOpen(true)}
-          >
-            Standup digest
-          </button>
-          {tab === 'board' && !activeSprint ? (
+      <div className="workspace-content">
+        <header className="topbar">
+          <div className="topbar-left">
             <button
               type="button"
-              className="btn-ghost"
-              onClick={() => setSprintOpen(true)}
+              className="btn-ghost mobile-menu-btn"
+              onClick={() => setSidebarOpen(true)}
             >
-              Start sprint
+              Menu
             </button>
-          ) : null}
-          {tab === 'board' && activeSprint ? (
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={() => completeSprintMut.mutate(activeSprint.id)}
-            >
-              Complete sprint
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {(tab === 'board' || tab === 'backlog') ? (
-        <div className="filter-bar" aria-label="Filter tickets">
-          <select
-            aria-label="Filter by priority"
-            value={filterPriority}
-            onChange={(e) => setFilterPriority(e.target.value)}
-          >
-            <option value="">All priorities</option>
-            <option value="urgent">Urgent</option>
-            <option value="high">High</option>
-            <option value="medium">Medium</option>
-            <option value="low">Low</option>
-          </select>
-
-          <select
-            aria-label="Filter by tag"
-            value={filterTag}
-            onChange={(e) => setFilterTag(e.target.value)}
-          >
-            <option value="">All tags</option>
-            {availableTags.map((t) => (
-              <option key={t} value={t}>
-                #{t}
-              </option>
-            ))}
-          </select>
-
-          <input
-            aria-label="Filter by owner or agent"
-            value={filterOwner}
-            onChange={(e) => setFilterOwner(e.target.value)}
-            placeholder="Filter owner / agent..."
-          />
-
-          {(filterPriority || filterTag || filterOwner) ? (
-            <button
-              type="button"
-              className="btn-text"
-              onClick={() => {
-                setFilterPriority('');
-                setFilterTag('');
-                setFilterOwner('');
-              }}
-            >
-              Clear filters
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-
-      <main className="workspace-main">
-        {projectId && !issuesQuery.isLoading && allIssues.length === 0 ? (
-          <div className="sample-banner">
-            <div className="sample-banner-copy">
-              <strong>This project has no tickets yet.</strong>
-              <span>
-                Load a sample sprint to test Board, Definition of done, Triage, Retro, and Health views right away.
-              </span>
+            <div className="topbar-crumb">
+              <h1 className="subbar-title">
+                {tab === 'backlog'
+                  ? 'Backlog & sprint planning'
+                  : tab === 'board'
+                    ? activeSprint
+                      ? activeSprint.name
+                      : 'Active board'
+                    : tab === 'triage'
+                      ? 'Triage inbox'
+                      : tab === 'retro'
+                        ? 'Sprint retrospective'
+                        : tab === 'health'
+                          ? 'Flow health'
+                          : 'Team & API tokens'}
+              </h1>
+              {tab === 'board' && activeSprint?.goal ? (
+                <span className="subbar-meta">{activeSprint.goal}</span>
+              ) : null}
+              {tab === 'triage' ? (
+                <span className="subbar-meta">
+                  J/K navigate · A accept · D decline
+                </span>
+              ) : null}
             </div>
+          </div>
+
+          <div className="topbar-right">
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setStandupOpen(true)}
+            >
+              Standup
+            </button>
+            {tab === 'board' && !activeSprint ? (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setSprintOpen(true)}
+              >
+                Start sprint
+              </button>
+            ) : null}
+            {tab === 'board' && activeSprint ? (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => completeSprintMut.mutate(activeSprint.id)}
+              >
+                Complete sprint
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setSearchOpen(true)}
+            >
+              Search<span className="kbd">⌘K</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={toggleTheme}
+              aria-label={`Switch to ${scheme === 'dark' ? 'light' : 'dark'} theme`}
+            >
+              {scheme === 'dark' ? 'Light' : 'Dark'}
+            </button>
             <button
               type="button"
               className="btn-primary"
-              disabled={loadSampleMut.isPending}
-              onClick={() => loadSampleMut.mutate()}
+              onClick={() => {
+                setCreateStatus(tab === 'triage' ? 'triage' : 'todo');
+                setCreateSprintId(
+                  tab === 'board' && activeSprint ? activeSprint.id : '',
+                );
+                setCreateOpen(true);
+              }}
             >
-              {loadSampleMut.isPending ? 'Loading sample...' : 'Load sample sprint'}
+              New ticket<span className="kbd">C</span>
             </button>
+          </div>
+        </header>
+
+        {(tab === 'board' || tab === 'backlog') ? (
+          <div className="filter-bar" aria-label="Filter tickets">
+            <select
+              aria-label="Filter by priority"
+              value={filterPriority}
+              onChange={(e) => setFilterPriority(e.target.value)}
+            >
+              <option value="">All priorities</option>
+              <option value="urgent">Urgent</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+
+            <select
+              aria-label="Filter by tag"
+              value={filterTag}
+              onChange={(e) => setFilterTag(e.target.value)}
+            >
+              <option value="">All tags</option>
+              {availableTags.map((t) => (
+                <option key={t} value={t}>
+                  #{t}
+                </option>
+              ))}
+            </select>
+
+            <input
+              aria-label="Filter by owner or agent"
+              value={filterOwner}
+              onChange={(e) => setFilterOwner(e.target.value)}
+              placeholder="Filter owner / agent..."
+            />
+
+            {(filterPriority || filterTag || filterOwner) ? (
+              <button
+                type="button"
+                className="btn-text"
+                onClick={() => {
+                  setFilterPriority('');
+                  setFilterTag('');
+                  setFilterOwner('');
+                }}
+              >
+                Clear filters
+              </button>
+            ) : null}
           </div>
         ) : null}
 
-        {tab === 'board' ? (
-          <BoardView
-            issues={boardIssues}
-            onSelectIssue={setActiveIssueKey}
-            onMoveIssue={(args) => moveIssueMut.mutate(args)}
-            onQuickAdd={(status, quickTitle) =>
-              quickAddMut.mutate({ status, title: quickTitle })
-            }
-          />
-        ) : null}
+        <main className="workspace-main">
+          {projectId && !issuesQuery.isLoading && allIssues.length === 0 ? (
+            <div className="sample-banner">
+              <div className="sample-banner-copy">
+                <strong>This project has no tickets yet.</strong>
+                <span>
+                  Load a sample sprint with an Epic, planned sprint, DoD checklists, and Triage items to explore the full workflow.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={loadSampleMut.isPending}
+                onClick={() => loadSampleMut.mutate()}
+              >
+                {loadSampleMut.isPending
+                  ? 'Loading sample...'
+                  : 'Load sample sprint'}
+              </button>
+            </div>
+          ) : null}
 
-        {tab === 'backlog' ? (
-          <div className="list-panel">
-            {selectedKeys.length > 0 ? (
-              <div className="bulk-bar">
-                <span className="issue-key">{selectedKeys.length} selected</span>
-                <div className="list-row-actions">
-                  {activeSprint ? (
+          {tab === 'board' && !activeSprint && allIssues.length > 0 ? (
+            <div className="sample-banner">
+              <div className="sample-banner-copy">
+                <strong>No active sprint running.</strong>
+                <span>
+                  Plan tickets in Backlog &amp; Sprints and start a sprint to focus this board.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => setTab('backlog')}
+              >
+                Go to Sprint Planning
+              </button>
+            </div>
+          ) : null}
+
+          {tab === 'backlog' && projectId ? (
+            <BacklogSprintView
+              projectId={projectId}
+              sprints={sprintsQuery.data ?? []}
+              allIssues={planningIssues}
+              selectedKeys={selectedKeys}
+              onToggleSelectKey={toggleSelectKey}
+              onClearSelected={() => setSelectedKeys([])}
+              onSelectIssue={setActiveIssueKey}
+              onNotify={notify}
+            />
+          ) : null}
+
+          {tab === 'board' ? (
+            <BoardView
+              issues={boardIssues}
+              epicTitles={epicTitles}
+              onSelectIssue={setActiveIssueKey}
+              onMoveIssue={(args) => moveIssueMut.mutate(args)}
+              onQuickAdd={(status, quickTitle) =>
+                quickAddMut.mutate({ status, title: quickTitle })
+              }
+            />
+          ) : null}
+
+          {tab === 'triage' ? (
+            <div className="list-panel">
+              {selectedKeys.length > 0 ? (
+                <div className="bulk-bar">
+                  <span className="issue-key">
+                    {selectedKeys.length} selected
+                  </span>
+                  <div className="list-row-actions">
                     <button
                       type="button"
                       className="btn-primary"
                       onClick={() =>
                         bulkMut.mutate({
                           keys: selectedKeys,
-                          sprint_id: activeSprint.id,
+                          status: 'todo',
+                          sprint_id: activeSprint?.id ?? null,
                         })
                       }
                     >
-                      Move to {activeSprint.name}
+                      Accept selected
                     </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() =>
-                      bulkMut.mutate({ keys: selectedKeys, priority: 'high' })
-                    }
-                  >
-                    Mark high
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() =>
-                      bulkMut.mutate({ keys: selectedKeys, status: 'done' })
-                    }
-                  >
-                    Mark done
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-text"
-                    onClick={() => setSelectedKeys([])}
-                  >
-                    Clear
-                  </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() =>
+                        bulkMut.mutate({
+                          keys: selectedKeys,
+                          status: 'declined',
+                        })
+                      }
+                    >
+                      Decline selected
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-text"
+                      onClick={() => setSelectedKeys([])}
+                    >
+                      Clear
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ) : null}
-            {backlogIssues.length === 0 ? (
-              <p className="empty-state">
-                Backlog is clear. Press C to capture a ticket.
-              </p>
-            ) : (
-              backlogIssues.map((issue) => (
-                <div key={issue.id} className="list-row">
-                  <input
-                    type="checkbox"
-                    checked={selectedKeys.includes(issue.key)}
-                    onChange={() => toggleSelectKey(issue.key)}
-                    aria-label={`Select ${issue.key}`}
-                  />
-                  <button
-                    type="button"
-                    className="list-row-main"
-                    onClick={() => setActiveIssueKey(issue.key)}
+              ) : null}
+              {triageIssues.length === 0 ? (
+                <p className="empty-state">
+                  Triage inbox is clear. Items filed via kvikk mcp or kvikk triage appear here.
+                </p>
+              ) : (
+                triageIssues.map((issue, idx) => (
+                  <div
+                    key={issue.id}
+                    className={`list-row ${idx === Math.min(triageCursor, triageIssues.length - 1) ? 'is-selected' : ''}`}
                   >
-                    <span className="issue-key">{issue.key}</span>
-                    <span className="list-row-title">{issue.title}</span>
-                    <span className="priority-text" data-priority={issue.priority}>
-                      {issue.priority}
-                    </span>
-                  </button>
-                  <div className="list-row-actions">
-                    {activeSprint ? (
+                    <input
+                      type="checkbox"
+                      checked={selectedKeys.includes(issue.key)}
+                      onChange={() => toggleSelectKey(issue.key)}
+                      aria-label={`Select ${issue.key}`}
+                    />
+                    <button
+                      type="button"
+                      className="list-row-main"
+                      onClick={() => setActiveIssueKey(issue.key)}
+                    >
+                      <span className="type-code" data-type={issue.issue_type}>
+                        {(issue.issue_type || 'task').toUpperCase()}
+                      </span>
+                      <span className="issue-key">{issue.key}</span>
+                      <span className="list-row-title">{issue.title}</span>
+                      <span
+                        className="priority-text"
+                        data-priority={issue.priority}
+                      >
+                        {issue.priority}
+                      </span>
+                    </button>
+                    <div className="list-row-actions">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => {
+                          quickUpdateMut.mutate({
+                            key: issue.key,
+                            patch: {
+                              status: 'todo',
+                              sprint_id: activeSprint?.id ?? null,
+                              expected_updated_at: issue.updated_at,
+                            },
+                          });
+                          notify(`Accepted ${issue.key}`);
+                        }}
+                      >
+                        Accept
+                      </button>
                       <button
                         type="button"
                         className="btn-ghost"
@@ -1017,145 +1203,87 @@ export function App() {
                           quickUpdateMut.mutate({
                             key: issue.key,
                             patch: {
-                              sprint_id: activeSprint.id,
+                              status: 'declined',
                               expected_updated_at: issue.updated_at,
                             },
                           });
-                          notify(`Moved ${issue.key} to ${activeSprint.name}`);
+                          notify(`Declined ${issue.key}`);
                         }}
                       >
-                        Add to sprint
+                        Decline
                       </button>
-                    ) : null}
+                    </div>
                   </div>
-                </div>
-              ))
-            )}
-          </div>
-        ) : null}
+                ))
+              )}
+            </div>
+          ) : null}
 
-        {tab === 'triage' ? (
-          <div className="list-panel">
-            {selectedKeys.length > 0 ? (
-              <div className="bulk-bar">
-                <span className="issue-key">{selectedKeys.length} selected</span>
-                <div className="list-row-actions">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() =>
-                      bulkMut.mutate({
-                        keys: selectedKeys,
-                        status: 'todo',
-                        sprint_id: activeSprint?.id ?? null,
-                      })
-                    }
-                  >
-                    Accept selected
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() =>
-                      bulkMut.mutate({ keys: selectedKeys, status: 'declined' })
-                    }
-                  >
-                    Decline selected
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-text"
-                    onClick={() => setSelectedKeys([])}
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-            ) : null}
-            {triageIssues.length === 0 ? (
-              <p className="empty-state">
-                Triage inbox is clear. Items filed via kvikk mcp or kvikk triage appear here.
-              </p>
-            ) : (
-              triageIssues.map((issue, idx) => (
-                <div
-                  key={issue.id}
-                  className={`list-row ${idx === Math.min(triageCursor, triageIssues.length - 1) ? 'is-selected' : ''}`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedKeys.includes(issue.key)}
-                    onChange={() => toggleSelectKey(issue.key)}
-                    aria-label={`Select ${issue.key}`}
-                  />
-                  <button
-                    type="button"
-                    className="list-row-main"
-                    onClick={() => setActiveIssueKey(issue.key)}
-                  >
-                    <span className="issue-key">{issue.key}</span>
-                    <span className="list-row-title">{issue.title}</span>
-                    <span className="priority-text" data-priority={issue.priority}>
-                      {issue.priority}
-                    </span>
-                  </button>
-                  <div className="list-row-actions">
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => {
-                        quickUpdateMut.mutate({
-                          key: issue.key,
-                          patch: {
-                            status: 'todo',
-                            sprint_id: activeSprint?.id ?? null,
-                            expected_updated_at: issue.updated_at,
-                          },
-                        });
-                        notify(`Accepted ${issue.key}`);
-                      }}
-                    >
-                      Accept
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      onClick={() => {
-                        quickUpdateMut.mutate({
-                          key: issue.key,
-                          patch: {
-                            status: 'declined',
-                            expected_updated_at: issue.updated_at,
-                          },
-                        });
-                        notify(`Declined ${issue.key}`);
-                      }}
-                    >
-                      Decline
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        ) : null}
-        {tab === 'retro' && projectId ? (
-          <RetroView
-            projectId={projectId}
-            sprintId={activeSprint?.id ?? null}
-            onSelectIssue={setActiveIssueKey}
-            onNotify={notify}
-          />
-        ) : null}
+          {tab === 'retro' && projectId ? (
+            <RetroView
+              projectId={projectId}
+              sprintId={activeSprint?.id ?? null}
+              onSelectIssue={setActiveIssueKey}
+              onNotify={notify}
+            />
+          ) : null}
 
-        {tab === 'health' && projectId ? (
-          <HealthView
-            projectId={projectId}
-            activeSprintId={activeSprint?.id ?? null}
-            onSelectIssue={setActiveIssueKey}
-          />
-        ) : null}
-      </main>
+          {tab === 'health' && projectId ? (
+            <HealthView
+              projectId={projectId}
+              activeSprintId={activeSprint?.id ?? null}
+              onSelectIssue={setActiveIssueKey}
+            />
+          ) : null}
+
+          {tab === 'team' ? (
+            <TeamView currentUser={currentUser} onNotify={notify} />
+          ) : null}
+        </main>
+
+        <footer className="statusbar">
+          <span className="statusbar-left">
+            C new ticket · / search · 1-6 views ·{' '}
+            <button
+              type="button"
+              className="statusbar-btn"
+              onClick={() => setShortcutsOpen(true)}
+            >
+              ? shortcuts
+            </button>
+          </span>
+          <span>
+            SQLite WAL · {sseConnected ? 'SSE live' : 'SSE reconnecting'} · MCP /mcp ·{' '}
+            <a
+              href="/api/export"
+              download="kvikk-export.json"
+              style={{ color: 'inherit' }}
+            >
+              Export JSON
+            </a>
+            {' · '}
+            <label className="import-link">
+              Import JSON
+              <input
+                type="file"
+                accept="application/json"
+                hidden
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  try {
+                    const parsed = JSON.parse(await file.text());
+                    importMut.mutate(parsed);
+                  } catch {
+                    notify('Invalid JSON file');
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </span>
+        </footer>
+      </div>
 
       {/* Create Ticket Modal */}
       <ModalDialog
@@ -1182,7 +1310,11 @@ export function App() {
           </>
         }
       >
-        <form id="create-ticket-form" onSubmit={handleCreateSubmit} className="field">
+        <form
+          id="create-ticket-form"
+          onSubmit={handleCreateSubmit}
+          className="field"
+        >
           <div className="field">
             <label htmlFor="new-title">Title</label>
             <input
@@ -1196,6 +1328,19 @@ export function App() {
           </div>
 
           <div className="field-row">
+            <div className="field">
+              <label htmlFor="new-type">Type</label>
+              <select
+                id="new-type"
+                value={issueType}
+                onChange={(e) => setIssueType(e.target.value as IssueType)}
+              >
+                <option value="story">Story</option>
+                <option value="bug">Bug</option>
+                <option value="task">Task</option>
+                <option value="epic">Epic</option>
+              </select>
+            </div>
             <div className="field">
               <label htmlFor="new-status">Status</label>
               <select
@@ -1223,6 +1368,41 @@ export function App() {
             </div>
           </div>
 
+          {issueType !== 'epic' ? (
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="new-sprint">Sprint</label>
+                <select
+                  id="new-sprint"
+                  value={createSprintId}
+                  onChange={(e) => setCreateSprintId(e.target.value)}
+                >
+                  <option value="">Backlog</option>
+                  {openSprints.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="new-epic">Epic</label>
+                <select
+                  id="new-epic"
+                  value={createEpicId}
+                  onChange={(e) => setCreateEpicId(e.target.value)}
+                >
+                  <option value="">No epic</option>
+                  {epics.map((ep) => (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.key} {ep.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          ) : null}
+
           <div className="field">
             <label htmlFor="new-desc">Description (Markdown)</label>
             <textarea
@@ -1234,7 +1414,9 @@ export function App() {
           </div>
 
           <div className="field">
-            <label htmlFor="new-dod">Definition of done (one item per line)</label>
+            <label htmlFor="new-dod">
+              Definition of done (one item per line)
+            </label>
             <textarea
               id="new-dod"
               value={dodText}
@@ -1427,9 +1609,14 @@ export function App() {
                     setActiveIssueKey(issue.key);
                   }}
                 >
+                  <span className="type-code" data-type={issue.issue_type}>
+                    {(issue.issue_type || 'task').toUpperCase()}
+                  </span>
                   <span className="issue-key">{issue.key}</span>
                   <span className="list-row-title">{issue.title}</span>
-                  <span className="priority-text">{issue.status.replace('_', ' ')}</span>
+                  <span className="priority-text">
+                    {issue.status.replace('_', ' ')}
+                  </span>
                 </button>
               </div>
             ))
@@ -1460,9 +1647,11 @@ export function App() {
           <div className="shortcut-row">
             <span className="shortcut-keys">
               <kbd className="shortcut-key">1</kbd>
-              <kbd className="shortcut-key">5</kbd>
+              <kbd className="shortcut-key">6</kbd>
             </span>
-            <span>Switch views (Board, Backlog, Triage, Retro, Health)</span>
+            <span>
+              Switch views (Backlog, Board, Triage, Retro, Health, Team)
+            </span>
           </div>
           <div className="shortcut-row">
             <span className="shortcut-keys">
@@ -1490,6 +1679,9 @@ export function App() {
       <IssueDetailModal
         issueKey={activeIssueKey}
         sprints={sprintsQuery.data ?? []}
+        epics={epics}
+        users={usersQuery.data ?? []}
+        currentUser={currentUser}
         onClose={() => setActiveIssueKey(null)}
         onNotify={notify}
       />
@@ -1499,45 +1691,6 @@ export function App() {
           {toast}
         </div>
       ) : null}
-
-      <footer className="statusbar">
-        <span className="statusbar-left">
-          C new ticket · / search · 1-5 views ·{' '}
-          <button
-            type="button"
-            className="statusbar-btn"
-            onClick={() => setShortcutsOpen(true)}
-          >
-            ? shortcuts
-          </button>
-        </span>
-        <span>
-          SQLite WAL · {sseConnected ? 'SSE live' : 'SSE reconnecting'} · MCP /mcp ·{' '}
-          <a href="/api/export" download="kvikk-export.json" style={{ color: 'inherit' }}>
-            Export JSON
-          </a>
-          {' · '}
-          <label className="import-link">
-            Import JSON
-            <input
-              type="file"
-              accept="application/json"
-              hidden
-              onChange={async (e) => {
-                const file = e.target.files?.[0];
-                if (!file) return;
-                try {
-                  const parsed = JSON.parse(await file.text());
-                  importMut.mutate(parsed);
-                } catch {
-                  notify('Invalid JSON file');
-                }
-                e.target.value = '';
-              }}
-            />
-          </label>
-        </span>
-      </footer>
     </div>
   );
 }

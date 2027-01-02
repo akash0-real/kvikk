@@ -14,6 +14,7 @@ const BOARD_COLUMNS: { status: IssueStatus; label: string }[] = [
 
 interface BoardViewProps {
   issues: Issue[];
+  epicTitles?: Map<string, string>;
   onSelectIssue: (key: string) => void;
   onMoveIssue: (args: {
     key: string;
@@ -27,6 +28,7 @@ interface BoardViewProps {
 
 export function BoardView({
   issues,
+  epicTitles,
   onSelectIssue,
   onMoveIssue,
   onQuickAdd,
@@ -41,6 +43,7 @@ export function BoardView({
             status={col.status}
             label={col.label}
             issues={colIssues}
+            epicTitles={epicTitles}
             onSelectIssue={onSelectIssue}
             onMoveIssue={onMoveIssue}
             onQuickAdd={onQuickAdd}
@@ -55,6 +58,7 @@ interface BoardColumnProps {
   status: IssueStatus;
   label: string;
   issues: Issue[];
+  epicTitles?: Map<string, string>;
   onSelectIssue: (key: string) => void;
   onMoveIssue: BoardViewProps['onMoveIssue'];
   onQuickAdd: (status: IssueStatus, title: string) => void;
@@ -64,6 +68,7 @@ function BoardColumn({
   status,
   label,
   issues,
+  epicTitles,
   onSelectIssue,
   onMoveIssue,
   onQuickAdd,
@@ -129,6 +134,7 @@ function BoardColumn({
           <IssueCard
             key={issue.id}
             issue={issue}
+            epicTitle={issue.epic_id ? epicTitles?.get(issue.epic_id) ?? null : null}
             prevIssueId={idx > 0 ? issues[idx - 1].id : null}
             onSelect={() => onSelectIssue(issue.key)}
             onDropBefore={(dragged) => {
@@ -193,12 +199,13 @@ function BoardColumn({
 
 interface IssueCardProps {
   issue: Issue;
+  epicTitle: string | null;
   prevIssueId: string | null;
   onSelect: () => void;
   onDropBefore: (dragged: Issue) => void;
 }
 
-function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
+function IssueCard({ issue, epicTitle, onSelect, onDropBefore }: IssueCardProps) {
   const ref = useRef<HTMLButtonElement>(null);
   const [dragging, setDragging] = useState(false);
   const [dropTarget, setDropTarget] = useState(false);
@@ -245,12 +252,22 @@ function IssueCard({ issue, onSelect, onDropBefore }: IssueCardProps) {
       onClick={onSelect}
     >
       <div className="card-top">
-        <span className="issue-key">{issue.key}</span>
+        <span className="card-top-left">
+          <span className="type-code" data-type={issue.issue_type}>
+            {(issue.issue_type || 'task').toUpperCase()}
+          </span>
+          <span className="issue-key">{issue.key}</span>
+        </span>
         <span className="priority-text" data-priority={issue.priority}>
           {issue.priority}
         </span>
       </div>
       <p className="card-title">{issue.title}</p>
+      {epicTitle ? (
+        <div className="card-epic-row">
+          <span className="epic-tag">{epicTitle}</span>
+        </div>
+      ) : null}
       {(issue.dod_total > 0 ||
         issue.subtask_total > 0 ||
         issue.tags.length > 0 ||

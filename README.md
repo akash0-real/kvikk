@@ -4,12 +4,12 @@ Kvikk is a free, open-source (GPL-3.0), single-binary Scrum board built in Rust 
 
 ## Features
 
-- **Core Scrum & Kanban:** Projects, Sprints (with rollover & `carried xN` tracking), Backlog, 4-column drag-and-drop Board (`O(1)` fractional-index rank), Subtasks, `#tags`, Comments, Multi-role ownership (`Dev`, `Reviewer`, `QA`), and zero-JQL filters.
+- **Core Scrum & Sprint Planning:** Jira-style Backlog & Sprint Planning (stacked active + planned sprints, start/edit/complete rollover picker, Epics rail with progress, `story`/`bug`/`task`/`epic` issue types), 4-column drag-and-drop Active Board (`O(1)` fractional-index rank), Subtasks, `#tags`, Comments, Multi-role ownership (`Dev`, `Reviewer`, `QA`) with member autocomplete, and zero-JQL filters.
 - **Built-in Ceremonies:** Inline blind Fibonacci Planning Poker, 3-column Sprint Retrospectives with 1-click ticket conversion, and 24h Async Standup Markdown digests.
 - **Triage Inbox & MCP Server:** Coding agents connect via `kvikk mcp` (stdio) or `POST /mcp` (`/mcp/readonly`), take 30-minute atomic ticket leases, verify Definition of Done checklists with proof, and file bugs into Triage without cluttering your board.
 - **Passive Flow Health:** Exact Hyndman-Fan Type-7 50/85/95 cycle-time SLEs from append-only `issue_events`, Aging WIP detection, Carryover Rate, and an inline SVG Sprint Burndown chart.
 - **GitHub & Migrations:** HMAC-SHA256 verified GitHub PR webhook auto-transitions (`POST /api/webhooks/github`), lossless JSON export/import, plus Jira JSON (ADF to Markdown) and Linear CSV importers.
-- **Zero "SSO Tax":** Local mode requires no login. For self-hosted teams, enable Free OIDC (Google, Authentik, Keycloak, Pocket ID), GitHub OAuth2, or a shared `KVIKK_API_TOKEN`.
+- **Built-in Auth & Zero "SSO Tax":** Authentication is enabled by default with Argon2id email/password accounts (first registered user becomes `admin`) and Personal API Tokens for MCP/CLI. Optionally enable Free OIDC (Google, Authentik, Keycloak, Pocket ID), GitHub OAuth2, or a shared `KVIKK_API_TOKEN`—or pass `--no-auth` (`KVIKK_NO_AUTH=1`) for frictionless single-user local mode.
 
 ## Quickstart
 
@@ -18,12 +18,12 @@ cd web && npm ci && npm run build
 cd .. && cargo run -- serve
 ```
 
-Open `http://127.0.0.1:8080`. Keyboard shortcuts: `C` new ticket, `Cmd/Ctrl+K` or `/` search, `1`-`5` switch views (`Board`, `Backlog`, `Triage`, `Retro`, `Health`), `J`/`K`/`A`/`D` triage inbox.
+Open `http://127.0.0.1:8080`, create your first workspace admin account, and plan your first sprint (or run `cargo run -- serve --no-auth` to bypass login locally). Keyboard shortcuts: `C` new ticket, `Cmd/Ctrl+K` or `/` search, `1`-`6` switch views (`Backlog`, `Board`, `Triage`, `Retro`, `Health`, `Team`), `J`/`K`/`A`/`D` triage inbox, `?` shortcuts.
 
 ## CLI & MCP Commands
 
 ```bash
-kvikk serve --host 127.0.0.1 --port 8080
+kvikk serve --host 127.0.0.1 --port 8080 [--no-auth]
 kvikk mcp [--read-only]
 kvikk skill show
 
@@ -50,6 +50,7 @@ Use `Dockerfile` or `deploy/kvikk.service` behind Caddy/Traefik. Optional enviro
 ```bash
 KVIKK_DB=/var/lib/kvikk/kvikk.db
 KVIKK_PUBLIC_URL=https://kvikk.example.com
+KVIKK_NO_AUTH=1                     # Optional: disable auth for local single-user mode
 KVIKK_API_TOKEN=...                 # Bearer token + token login
 KVIKK_GITHUB_WEBHOOK_SECRET=...     # HMAC-SHA256 for /api/webhooks/github
 KVIKK_GITHUB_CLIENT_ID=...          # GitHub OAuth2
